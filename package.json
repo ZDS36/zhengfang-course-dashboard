@@ -1,0 +1,12 @@
+{
+  "name": "zhengfang-course-dashboard",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Local multi-profile dashboard for the course selection runner",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "playwright": "1.62.1"
+  }
+}

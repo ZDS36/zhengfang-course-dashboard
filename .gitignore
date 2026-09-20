@@ -1,0 +1,17 @@
+# Local account data and authenticated sessions
+profiles.json
+profiles/
+state.json
+templates.json
+config.json
+
+# Runtime output and secrets
+*.log
+.env
+.env.*
+!.env.example
+
+# Installed dependencies and operating-system files
+node_modules/
+.DS_Store
+Thumbs.db
