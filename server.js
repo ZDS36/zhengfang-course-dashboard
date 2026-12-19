@@ -17,6 +17,7 @@ const scheduled = new Map();
 const inspectors = new Map();
 const openingInspectors = new Map();
 const MAX_MANAGED_LOG_BYTES = 256 * 1024;
+const ROUTE_DISCOVERY_TIMEOUT_MS = Math.max(1000, Number(process.env.DASHBOARD_ROUTE_DISCOVERY_TIMEOUT_MS) || 120 * 1000);
 const playwright = require('playwright');
 const requestParams = require(path.join(ENGINE, 'lib', 'params'));
 
@@ -25,8 +26,64 @@ for (const dir of [PROFILES, ENGINE]) fs.mkdirSync(dir, { recursive: true });
 function readJson(file, fallback) {
   try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return fallback; }
 }
+function readProfilesStrict() {
+  let text;
+  try { text = fs.readFileSync(DATA, 'utf8'); }
+  catch (error) {
+    if (error && error.code === 'ENOENT') return [];
+    throw new Error('无法读取档案数据：' + (error && error.message || error));
+  }
+  if (!text.trim()) throw new Error('档案数据文件为空或损坏，已停止写入以保护数据；可从 profiles.json.bak 恢复。');
+  let data;
+  try { data = JSON.parse(text); }
+  catch { throw new Error('档案数据文件格式损坏，已停止写入以保护数据；可从 profiles.json.bak 恢复。'); }
+  if (Array.isArray(data)) return data;
+  if (data && typeof data === 'object') return [data];
+  throw new Error('档案数据文件格式错误，已停止写入以保护数据。');
+}
 function writeJson(file, value) {
-  fs.writeFileSync(file, JSON.stringify(value, null, 2), 'utf8');
+  const dir = path.dirname(file);
+  fs.mkdirSync(dir, { recursive: true });
+  const text = JSON.stringify(value, null, 2);
+  const tmp = `${file}.tmp-${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
+  let fd;
+  try {
+    fd = fs.openSync(tmp, 'w');
+    fs.writeFileSync(fd, text, 'utf8');
+    try { fs.fsyncSync(fd); } catch {}
+    fs.closeSync(fd); fd = undefined;
+    if (fs.existsSync(file)) { try { fs.copyFileSync(file, file + '.bak'); } catch {} }
+    fs.renameSync(tmp, file);
+  } catch (error) {
+    try { if (fd !== undefined) fs.closeSync(fd); } catch {}
+    try { fs.unlinkSync(tmp); } catch {}
+    throw error;
+  }
+}
+function replaceFileSync(temp, target) {
+  try { fs.renameSync(temp, target); }
+  catch {
+    fs.copyFileSync(temp, target);
+    try { fs.unlinkSync(temp); } catch {}
+  }
+}
+function tempStatePath(stateFile, tag) {
+  return stateFile + '.' + tag + '-' + process.pid + '-' + Date.now() + '-' + crypto.randomBytes(3).toString('hex');
+}
+let profileWriteChain = Promise.resolve();
+function withProfilesLock(task) {
+  const run = profileWriteChain.then(task, task);
+  profileWriteChain = run.then(() => undefined, () => undefined);
+  return run;
+}
+function mutateProfiles(mutator) {
+  return withProfilesLock(async () => {
+    const profiles = readProfilesStrict();
+    const migrated = migrateLegacyProfileIds(profiles);
+    const outcome = await mutator(profiles);
+    if (migrated || outcome !== false) saveProfiles(profiles);
+    return outcome;
+  });
 }
 function parseSelectionUrl(value) {
   if (typeof value !== 'string' || value.length > 2048) throw new Error('请输入完整的选课页面网址。');
@@ -57,9 +114,11 @@ function hasStaleRuntime(profile) {
 function setSelectionEntry(profile, entry) {
   const oldOrigin = siteOrigin(profile);
   const oldEntry = entryKey(profile);
-  if (oldOrigin !== entry.base && !profile.sessionOrigin) profile.sessionOrigin = oldOrigin;
-  if (oldOrigin !== entry.base && !profile.credentialOrigin) profile.credentialOrigin = oldOrigin;
-  if (oldEntry !== selectionUrl(entry) && !profile.templateEntry) profile.templateEntry = oldEntry;
+  const hadOrigin = Boolean(profile.base);
+  const hadEntry = Boolean(profile.base && profile.indexPath && profile.gnmkdm);
+  if (hadOrigin && oldOrigin !== entry.base && !profile.sessionOrigin) profile.sessionOrigin = oldOrigin;
+  if (hadOrigin && oldOrigin !== entry.base && !profile.credentialOrigin) profile.credentialOrigin = oldOrigin;
+  if (hadEntry && oldEntry !== selectionUrl(entry) && !profile.templateEntry) profile.templateEntry = oldEntry;
   const changed = oldEntry !== selectionUrl(entry);
   Object.assign(profile, entry);
   if (changed) {
@@ -72,26 +131,46 @@ function setSelectionEntry(profile, entry) {
 }
 function migrateLegacyProfileIds(profiles) {
   let changed = false;
-  const seen = new Set();
+  const seenIds = new Set();
+  const seenRuntime = new Set();
+  const validKey = value => /^[a-zA-Z0-9_-]+$/.test(String(value || ''));
+  const freshId = () => {
+    let next = profileId();
+    while (seenIds.has(next)) next = profileId();
+    return next;
+  };
   for (const profile of profiles) {
     const current = String(profile.id || '').trim();
-    if (!current || current === '-' || seen.has(current)) {
-      const next = profileId();
-      profile.runtimeId = String(profile.runtimeId || current || next);
-      profile.id = next;
+    const runtime = String(profile.runtimeId || '').trim();
+    const needsNewId = !current || current === '-' || !validKey(current) || seenIds.has(current);
+    if (needsNewId) {
+      const keepRuntime = validKey(runtime) && !seenRuntime.has(runtime);
+      const legacyRuntime = !runtime && validKey(current) && !seenRuntime.has(current);
+      if (!keepRuntime) profile.runtimeId = legacyRuntime ? current : freshId();
+      profile.id = freshId();
+      changed = true;
+    } else if (validKey(runtime) && seenRuntime.has(runtime)) {
+      profile.runtimeId = freshId();
+      changed = true;
+    } else if (runtime && !validKey(runtime)) {
+      delete profile.runtimeId;
       changed = true;
     }
-    seen.add(profile.id);
+    seenIds.add(profile.id);
+    seenRuntime.add(validKey(profile.runtimeId) ? profile.runtimeId : profile.id);
   }
   return changed;
 }
 function listProfiles() {
-  const data = readJson(DATA, []);
-  const profiles = Array.isArray(data) ? data : (data ? [data] : []);
-  if (migrateLegacyProfileIds(profiles)) saveProfiles(profiles);
-  return profiles;
+  return readProfilesStrict();
 }
 function saveProfiles(value) { writeJson(DATA, value); }
+try {
+  const startupProfiles = readProfilesStrict();
+  if (migrateLegacyProfileIds(startupProfiles)) saveProfiles(startupProfiles);
+} catch (error) {
+  console.error('档案数据读取失败：' + (error && error.message || error));
+}
 function profileId() { return `profile-${crypto.randomUUID()}`; }
 function defaultProfile(name) {
   return {
@@ -178,9 +257,9 @@ function updateEditableProfile(profile, updates) {
     profile.credentialOrigin = siteOrigin(profile);
   }
 }
-function clearSensitiveRuntimeData(id) {
-  const dir = runtimeDir(id);
-  for (const name of ['state.json', 'templates.json', 'config.json', 'grab.log']) {
+function clearSensitiveRuntimeData(profileOrId) {
+  const dir = runtimeDir(profileOrId);
+  for (const name of ['state.json', 'templates.json', 'config.json', 'templates.json.bak', 'config.json.bak', 'grab.log', 'grab.prev.log']) {
     const file = path.join(dir, name);
     try { if (fs.existsSync(file)) fs.writeFileSync(file, '', 'utf8'); } catch {}
   }
@@ -236,6 +315,12 @@ function looksLikeLoginPage(text, url) {
   try { pathname = new URL(url).pathname; } catch {}
   return /type\s*=\s*["']password|验证码|统一身份认证|用户登录/.test(source) || /(?:^|\/)(?:login|auth|sso)(?:[\/?#]|$)/i.test(pathname);
 }
+function looksLikeJsonText(value) {
+  const trimmed = String(value || '').trim();
+  if (!trimmed) return false;
+  if (trimmed.charAt(0) === '{' || trimmed.charAt(0) === '[') return true;
+  try { JSON.parse(trimmed); return true; } catch { return false; }
+}
 function looksLikeAuthenticatedPortal(text) {
   return /退出登录|退出系统|安全退出|注销登录|\blog\s*out\b|\bsign\s*out\b/i.test(String(text || ''));
 }
@@ -257,6 +342,9 @@ function appendProfileHistory(profile, type, status, message) {
   const history = Array.isArray(profile.history) ? profile.history : [];
   history.unshift({ at: new Date().toISOString(), type, status, message: String(message || '').slice(0, 160) });
   profile.history = history.slice(0, 8);
+}
+function precheckInputKey(profile) {
+  return [entryKey(profile), String(profile.jxb || ''), String(profile.kw || ''), String(profile.njdm_id || '')].join('\n');
 }
 function queryTemplateState(profile) {
   const file = path.join(runtimeDir(profile), 'templates.json');
@@ -287,6 +375,17 @@ function readinessLabel(profile) {
   if (isProfileReady(profile)) return '可启动';
   return '待预检';
 }
+function normalizedRouteDiscovery(profile) {
+  const route = profile.routeDiscovery;
+  if (!route) return null;
+  if (!route.verifiedAt && route.status === '等待真实选课查询') {
+    const started = Date.parse(route.startedAt || '');
+    if (!Number.isFinite(started) || Date.now() - started > ROUTE_DISCOVERY_TIMEOUT_MS) {
+      return { ...route, status: '识别已超时', message: '选课入口识别已超时，请重新点击“重新识别选课入口”，并在打开的窗口里进入选课页点一次查询。' };
+    }
+  }
+  return route;
+}
 function readinessDetails(profile) {
   const details = [];
   const targetIssue = teachingClassIssue(profile);
@@ -306,7 +405,8 @@ function readinessDetails(profile) {
   if (precheckStatus === '未匹配') details.push('已查询到课程列表，但未找到与教学班 ID 完全一致的课程。');
   else if (precheckStatus === '校验失败' || precheckStatus === '异常') details.push(friendlyPrecheckMessage(profile.precheck && profile.precheck.message) || '预选校验未完成，请查看日志。');
   else if (!precheckStatus) details.push('尚未进行预选校验。');
-  if (profile.routeDiscovery && !profile.routeDiscovery.verifiedAt) details.push(profile.routeDiscovery.message || '正在等待从真实选课查询中确认入口。');
+  const routeDiscovery = normalizedRouteDiscovery(profile);
+  if (routeDiscovery && !routeDiscovery.verifiedAt) details.push(routeDiscovery.message || '正在等待从真实选课查询中确认入口。');
   if (!details.length && isProfileReady(profile)) details.push('教学班 ID、登录会话、查询模板和预选状态均已就绪。');
   return details;
 }
@@ -352,7 +452,7 @@ function profileSummary(profile) {
     templateCapture: profile.templateCapture || null,
     loginCheck: profile.loginCheck || { status: '未检测', message: '', checkedAt: '' },
     recentHistory: (Array.isArray(profile.history) ? profile.history : []).slice(0, 4),
-    routeDiscovery: profile.routeDiscovery || null
+    routeDiscovery: normalizedRouteDiscovery(profile)
   };
 }
 function readinessReport() {
@@ -371,7 +471,31 @@ function send(res, code, data) {
   res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8' }); res.end(JSON.stringify(data));
 }
 function body(req) {
-  return new Promise((resolve, reject) => { let raw = ''; req.on('data', d => raw += d); req.on('end', () => { try { resolve(raw ? JSON.parse(raw) : {}); } catch (e) { reject(e); } }); });
+  return new Promise((resolve, reject) => {
+    const MAX_BODY_BYTES = 1024 * 1024;
+    let raw = '';
+    let size = 0;
+    let settled = false;
+    const finish = (fn, value) => { if (settled) return; settled = true; fn(value); };
+    req.on('data', chunk => {
+      size += chunk.length;
+      if (size > MAX_BODY_BYTES) {
+        const error = new Error('请求体过大。');
+        error.statusCode = 413;
+        finish(reject, error);
+        try { req.resume(); } catch {}
+        return;
+      }
+      raw += chunk;
+    });
+    req.on('end', () => {
+      if (settled) return;
+      try { finish(resolve, raw ? JSON.parse(raw) : {}); }
+      catch (error) { finish(reject, error); }
+    });
+    req.on('aborted', () => finish(reject, new Error('请求已中止。')));
+    req.on('error', error => finish(reject, error));
+  });
 }
 function logs(id) {
   const file = path.join(runtimeDir(id), 'grab.log');
@@ -403,7 +527,7 @@ function normalizeTeachingClass(value) {
 }
 function matchesTeachingClass(course, target) {
   const expected = normalizeTeachingClass(target);
-  const candidates = [course.jxb_id, course.jxb, course.jxbmc, course.kch, course.kch_id]
+  const candidates = [course.jxb_id, course.jxb, course.jxbmc]
     .map(normalizeTeachingClass);
   if (candidates.includes(expected)) return true;
   const compact = expected.replace(/^\([^)]*\)-?/, '');
@@ -435,20 +559,34 @@ function matchedTeachingClass(course, profile) {
 function teachingClassMatchEvidence(course, target) {
   const expected = normalizeTeachingClass(target);
   const fields = [
-    ['jxb_id', course.jxb_id], ['jxb', course.jxb], ['jxbmc', course.jxbmc],
-    ['kch', course.kch], ['kch_id', course.kch_id]
+    ['jxb_id', course.jxb_id], ['jxb', course.jxb], ['jxbmc', course.jxbmc]
   ];
   const exact = fields.find(([, value]) => normalizeTeachingClass(value) === expected);
   if (exact) return '返回字段 ' + exact[0] + ' 与目标教学班 ID 完全一致（值：' + String(exact[1]) + '）';
   const compact = expected.replace(/^\([^)]*\)-?/, '');
   const parts = compact.match(/^([^-]+)-([^-]+)$/);
-  const courseCode = parts ? parts[1] : String(course.kch || course.kch_id || '');
-  const classSuffix = parts ? parts[2] : '';
+  if (!parts) return '返回字段与目标教学班匹配';
+  const courseCode = parts[1];
+  const classSuffix = parts[2];
   const classField = [['jxb_id', course.jxb_id], ['jxb', course.jxb], ['jxbmc', course.jxbmc]].find(([, value]) => {
     const normalized = normalizeTeachingClass(value);
     return normalized === classSuffix || normalized.endsWith('-' + classSuffix);
   });
   return '课程代码=' + courseCode + ' + 班号后缀=' + classSuffix + (classField ? '（返回字段 ' + classField[0] + '=' + String(classField[1]) + '）' : '');
+}
+function precheckMatchResult(profile, hit) {
+  const target = matchedTeachingClass(hit, profile);
+  const fields = [hit.jxb_id, hit.jxb, hit.jxbmc].filter(value => String(value || '').trim());
+  const details = [
+    '精确匹配成功',
+    '目标教学班 ID: ' + target,
+    '匹配依据: ' + teachingClassMatchEvidence(hit, target),
+    '课程: [' + (hit.kch || hit.kch_id || '') + '] ' + (hit.kcmc || '已匹配课程')
+  ];
+  if (fields.length) details.push('学校返回教学班字段: ' + fields.join(' / '));
+  if (String(profile.kw || '').trim()) details.push('关键词确认: ' + String(profile.kw).trim());
+  if (String(profile.njdm_id || '').trim() && String(hit.njdm_id || '').trim()) details.push('年级确认: ' + String(hit.njdm_id).trim());
+  return { status: '匹配成功', message: details.join(' | ') };
 }
 async function precheck(profile) {
   const jxb = String(profile.jxb || '').trim();
@@ -485,47 +623,57 @@ async function precheck(profile) {
         Referer: profile.base + profile.indexPath + '?gnmkdm=' + profile.gnmkdm
       }
     });
-    const response = await context.post(profile.base + '/xsxk/zzxkyzb_cxZzxkYzbPartDisplay.html', {
-      form: requestParams.flatten(requestParams.buildQueryParams(templates, resolveKklxdm(profile)))
-    });
-    const text = await response.text();
-    if (!response.ok()) {
-      const status = response.status();
-      if ([401, 403, 901].includes(status)) return { status: '需要登录', message: '登录会话无效（HTTP ' + status + '），请启动该账号重新登录。' };
-      return await classifyUnavailableSelection(profile, '教务系统返回 HTTP ' + status + '。');
+    const pageSize = Number(requestParams.QUERY_PAGE_SIZE) || 50;
+    const maxPages = 10;
+    const kklxdm = resolveKklxdm(profile);
+    let total = 0;
+    let previousSignature = '';
+    for (let page = 1; page <= maxPages; page++) {
+      const response = await context.post(profile.base + '/xsxk/zzxkyzb_cxZzxkYzbPartDisplay.html', {
+        form: requestParams.flatten(requestParams.buildQueryParams(templates, kklxdm, page))
+      });
+      const text = await response.text();
+      if (!response.ok()) {
+        const status = response.status();
+        if ([401, 403, 901].includes(status)) return { status: '需要登录', message: '登录会话无效（HTTP ' + status + '），请启动该账号重新登录。' };
+        return await classifyUnavailableSelection(profile, '教务系统返回 HTTP ' + status + '。');
+      }
+      const trimmed = String(text || '').trim();
+      if (trimmed.charAt(0) === '<') {
+        if (looksLikeLoginPage(text, response.url())) return { status: '需要登录', message: '登录会话已过期，请重新登录。' };
+        return await classifyUnavailableSelection(profile, '教务系统返回的不是课程数据；请在选课页查询一次后再校验。');
+      }
+      if (!trimmed) {
+        if (page > 1) break;
+        const pageResponse = await context.get(profile.base + profile.indexPath + '?gnmkdm=' + profile.gnmkdm, { timeout: 20000 });
+        const pageText = await pageResponse.text();
+        const looksLikeLogin = looksLikeLoginPage(pageText, pageResponse.url());
+        const selectionAvailable = pageResponse.ok() && pageResponse.url().includes('/xsxk/') && !looksLikeLogin;
+        if (!selectionAvailable) return await classifyUnavailableSelection(profile, '课程查询没有返回数据，请稍后重新校验。');
+        return { status: '待开放', message: '教务系统暂未返回课程数据，可能尚未开放。请在选课页点一次查询后再校验。' };
+      }
+      let data;
+      try { data = JSON.parse(trimmed); }
+      catch { return await classifyUnavailableSelection(profile, '教务系统返回的不是课程数据；请在选课页查询一次后再校验。'); }
+      let courses;
+      if (Array.isArray(data)) courses = data;
+      else if (data && typeof data === 'object' && Object.prototype.hasOwnProperty.call(data, 'tmpList')) {
+        courses = Array.isArray(data.tmpList) ? data.tmpList : (data.tmpList == null ? [] : null);
+      } else courses = null;
+      if (!Array.isArray(courses)) {
+        return await classifyUnavailableSelection(profile, '教务系统返回的数据结构无法识别；请在选课页查询一次后再校验。');
+      }
+      const signature = courses.length + '|' +
+        String(courses[0] && (courses[0].jxb_id || courses[0].kch || '')) + '|' +
+        String(courses[courses.length - 1] && (courses[courses.length - 1].jxb_id || courses[courses.length - 1].kch || ''));
+      if (page > 1 && signature === previousSignature) break;
+      previousSignature = signature;
+      const hit = courses.find(course => matchesProfileCourse(course, profile));
+      if (hit) return precheckMatchResult(profile, hit);
+      total += courses.length;
+      if (courses.length < pageSize) break;
     }
-    if (String(text).trim().charAt(0) === '<') {
-      if (looksLikeLoginPage(text, response.url())) return { status: '需要登录', message: '登录会话已过期，请重新登录。' };
-      return await classifyUnavailableSelection(profile, '教务系统返回的不是课程数据；请在选课页查询一次后再校验。');
-    }
-    if (!String(text).trim()) {
-      const pageResponse = await context.get(profile.base + profile.indexPath + '?gnmkdm=' + profile.gnmkdm, { timeout: 20000 });
-      const pageText = await pageResponse.text();
-      const looksLikeLogin = looksLikeLoginPage(pageText, pageResponse.url());
-      const selectionAvailable = pageResponse.ok() && pageResponse.url().includes('/xsxk/') && !looksLikeLogin;
-      if (!selectionAvailable) return await classifyUnavailableSelection(profile, '课程查询没有返回数据，请稍后重新校验。');
-      return { status: '待开放', message: '教务系统暂未返回课程数据，可能尚未开放。请在选课页点一次查询后再校验。' };
-    }
-    let data;
-    try { data = JSON.parse(text); }
-    catch { return await classifyUnavailableSelection(profile, '教务系统返回的不是课程数据；请在选课页查询一次后再校验。'); }
-    const courses = Array.isArray(data && data.tmpList) ? data.tmpList : [];
-    const hit = courses.find(course => matchesProfileCourse(course, profile));
-    if (hit) {
-      const target = matchedTeachingClass(hit, profile);
-      const fields = [hit.jxb_id, hit.jxb, hit.jxbmc].filter(value => String(value || '').trim());
-      const details = [
-        '精确匹配成功',
-        '目标教学班 ID: ' + target,
-        '匹配依据: ' + teachingClassMatchEvidence(hit, target),
-        '课程: [' + (hit.kch || hit.kch_id || '') + '] ' + (hit.kcmc || '已匹配课程')
-      ];
-      if (fields.length) details.push('学校返回教学班字段: ' + fields.join(' / '));
-      if (String(profile.kw || '').trim()) details.push('关键词确认: ' + String(profile.kw).trim());
-      if (String(profile.njdm_id || '').trim() && String(hit.njdm_id || '').trim()) details.push('年级确认: ' + String(hit.njdm_id).trim());
-      return { status: '匹配成功', message: details.join(' | ') };
-    }
-    if (!courses.length) return { status: '待开放', message: '当前课程列表为空，可能尚未开放预选查询。' };
+    if (!total) return { status: '待开放', message: '当前课程列表为空，可能尚未开放预选查询。' };
     return { status: '未匹配', message: '已查询课程列表，但未找到该教学班 ID。' };
   } catch (error) {
     return { status: '校验失败', message: '校验时出现系统异常，请重新登录并在选课页面点一次查询后再校验。' };
@@ -544,17 +692,19 @@ async function checkLogin(profile) {
     if ([401, 403, 901].includes(response.status())) return { status: '需要登录', message: '登录会话已失效（HTTP ' + response.status() + '）。' };
     const looksLikeLogin = looksLikeLoginPage(text, response.url());
     if (looksLikeLogin) return { status: '需要登录', message: '登录会话已失效，请重新登录。' };
-    const looksLikeSelectionPage = response.ok() && response.url().includes('/xsxk/') && !looksLikeLogin;
+    const looksLikeJson = looksLikeJsonText(text);
+    const looksLikeSelectionPage = response.ok() && response.url().includes('/xsxk/') && !looksLikeLogin && !looksLikeJson;
     if (looksLikeSelectionPage) return { status: '登录有效', message: '已能访问选课页面。', selectionAvailable: true };
-    if (response.ok() && sameOrigin(response.url(), profile.base) && looksLikeAuthenticatedPortal(text)) {
+    if (response.ok() && sameOrigin(response.url(), profile.base) && !looksLikeJson && looksLikeAuthenticatedPortal(text)) {
       return { status: '登录有效', message: '登录会话有效；选课入口暂未开放。', selectionAvailable: false };
     }
     const portalResponse = await context.get(profile.base, { timeout: 20000 });
     const portalText = await portalResponse.text();
+    const portalLooksJson = looksLikeJsonText(portalText);
     if ([401, 403, 901].includes(portalResponse.status()) || looksLikeLoginPage(portalText, portalResponse.url())) {
       return { status: '需要登录', message: '登录会话已失效，请重新登录。' };
     }
-    if (portalResponse.ok() && sameOrigin(portalResponse.url(), profile.base) && looksLikeAuthenticatedPortal(portalText)) {
+    if (portalResponse.ok() && sameOrigin(portalResponse.url(), profile.base) && !portalLooksJson && looksLikeAuthenticatedPortal(portalText)) {
       return { status: '登录有效', message: '登录会话有效；选课入口暂未开放。', selectionAvailable: false };
     }
     return { status: '检查失败', message: '教务系统暂未返回可验证页面，请稍后重试。' };
@@ -568,24 +718,31 @@ async function checkAllLoginProfiles() {
   const all = listProfiles();
   const summary = { checked: 0, valid: 0, loginRequired: 0, failed: 0 };
   for (const profile of all) {
+    const expectedEntry = entryKey(profile);
     const result = await checkLogin(profile);
-    profile.loginCheck = { ...result, checkedAt: new Date().toISOString() };
-    if (result.status === '登录有效' && result.selectionAvailable === false && !hasCapturedTemplate(profile)) {
-      profile.templateCapture = {
-        ...(profile.templateCapture || {}),
-        status: '等待选课开放',
-        message: '登录会话已保存；当前选课入口尚未开放，开放后进入选课页查询一次即可。',
-        updatedAt: new Date().toISOString()
-      };
+    const applied = await mutateProfiles(profiles => {
+      const target = profiles.find(item => item.id === profile.id);
+      if (!target || entryKey(target) !== expectedEntry) return false;
+      target.loginCheck = { ...result, checkedAt: new Date().toISOString() };
+      if (result.status === '登录有效' && result.selectionAvailable === false && !hasCapturedTemplate(target)) {
+        target.templateCapture = {
+          ...(target.templateCapture || {}),
+          status: '等待选课开放',
+          message: '登录会话已保存；当前选课入口尚未开放，开放后进入选课页查询一次即可。',
+          updatedAt: new Date().toISOString()
+        };
+      }
+      appendProfileHistory(target, '登录检查', result.status, result.message);
+      return true;
+    });
+    if (applied) {
+      summary.checked++;
+      if (result.status === '登录有效') summary.valid++;
+      else if (result.status === '需要登录') summary.loginRequired++;
+      else summary.failed++;
     }
-    appendProfileHistory(profile, '登录检查', result.status, result.message);
-    summary.checked++;
-    if (result.status === '登录有效') summary.valid++;
-    else if (result.status === '需要登录') summary.loginRequired++;
-    else summary.failed++;
     if (hasUsableSession(profile)) await new Promise(resolve => setTimeout(resolve, 250));
   }
-  saveProfiles(all);
   return summary;
 }
 async function precheckAllProfiles() {
@@ -593,64 +750,89 @@ async function precheckAllProfiles() {
   const summary = { checked: 0, matched: 0, pending: 0, loginRequired: 0, failed: 0, skipped: 0 };
   for (const profile of all) {
     if (!hasCourseTarget(profile)) { summary.skipped++; continue; }
+    const expectedInput = precheckInputKey(profile);
     const result = await precheck(profile);
-    profile.precheck = { ...result, checkedAt: new Date().toISOString() };
-    recordPrecheckLoginState(profile, result);
-    appendProfileHistory(profile, '预选校验', result.status, result.message);
-    summary.checked++;
-    if (result.status === '匹配成功') summary.matched++;
-    else if (result.status === '待开放') summary.pending++;
-    else if (result.status === '需要登录') summary.loginRequired++;
-    else summary.failed++;
+    const applied = await mutateProfiles(profiles => {
+      const target = profiles.find(item => item.id === profile.id);
+      if (!target || precheckInputKey(target) !== expectedInput) return false;
+      target.precheck = { ...result, checkedAt: new Date().toISOString() };
+      recordPrecheckLoginState(target, result);
+      appendProfileHistory(target, '预选校验', result.status, result.message);
+      return true;
+    });
+    if (applied) {
+      summary.checked++;
+      if (result.status === '匹配成功') summary.matched++;
+      else if (result.status === '待开放') summary.pending++;
+      else if (result.status === '需要登录') summary.loginRequired++;
+      else summary.failed++;
+    } else {
+      summary.skipped++;
+    }
     await new Promise(resolve => setTimeout(resolve, 400));
   }
-  saveProfiles(all);
   return summary;
 }
-function setAllDryRun(enabled) {
-  const all = listProfiles();
+async function setAllDryRun(enabled) {
   const value = Boolean(enabled);
-  let updated = 0;
-  for (const profile of all) {
-    if (Boolean(profile.dryRun) !== value) updated++;
-    profile.dryRun = value;
-  }
-  saveProfiles(all);
-  return { updated, dryRun: value };
+  return await mutateProfiles(profiles => {
+    let updated = 0;
+    for (const profile of profiles) {
+      if (Boolean(profile.dryRun) !== value) updated++;
+      profile.dryRun = value;
+    }
+    return { updated, dryRun: value };
+  });
 }
-async function closeInspection(id) {
+async function closeInspection(id, options = {}) {
   const entry = inspectors.get(id);
   inspectors.delete(id);
   if (entry) {
+    if (entry.routeWaitTimer) { clearTimeout(entry.routeWaitTimer); entry.routeWaitTimer = null; }
+    if (entry.discoveryTimer) { clearTimeout(entry.discoveryTimer); entry.discoveryTimer = null; }
     try { await entry.browser.close(); } catch {}
+    if (options.markRouteStopped && entry.isRouteDiscovery) {
+      await mutateProfiles(profiles => {
+        const saved = profiles.find(item => item.id === id);
+        if (!saved || !saved.routeDiscovery || saved.routeDiscovery.verifiedAt) return false;
+        saved.routeDiscovery = { ...saved.routeDiscovery, status: '识别已停止', message: '浏览器已关闭，尚未记录到选课查询；请重新识别后在选课页点一次查询。', updatedAt: new Date().toISOString() };
+        return true;
+      }).catch(() => {});
+    }
   }
 }
 function updateTemplateCapture(profileId, value) {
-  const profiles = listProfiles();
-  const profile = profiles.find(item => item.id === profileId);
-  if (!profile) return;
-  profile.templateCapture = { ...(profile.templateCapture || {}), ...value, updatedAt: new Date().toISOString() };
-  if (value.status === '已记录') {
-    profile.templateEntry = entryKey(profile);
-    profile.sessionOrigin = siteOrigin(profile);
-  }
-  saveProfiles(profiles);
+  return mutateProfiles(profiles => {
+    const profile = profiles.find(item => item.id === profileId);
+    if (!profile) return false;
+    if (profile.templateCapture && profile.templateCapture.status === '已记录' && value.status !== '已记录') return false;
+    profile.templateCapture = { ...(profile.templateCapture || {}), ...value, updatedAt: new Date().toISOString() };
+    if (value.status === '已记录') {
+      profile.templateEntry = entryKey(profile);
+      profile.sessionOrigin = siteOrigin(profile);
+      delete profile.precheck;
+      if (profile.routeDiscovery && !profile.routeDiscovery.verifiedAt) delete profile.routeDiscovery;
+    }
+    return true;
+  }).catch(() => false);
 }
-function updateLoginCheck(profileId, value) {
-  const profiles = listProfiles();
-  const profile = profiles.find(item => item.id === profileId);
-  if (!profile) return;
-  profile.loginCheck = { ...(profile.loginCheck || {}), ...value, checkedAt: new Date().toISOString() };
-  if (value.status === '登录有效') profile.sessionOrigin = siteOrigin(profile);
-  if (value.status === '登录有效' && value.selectionAvailable === false && !hasCapturedTemplate(profile)) {
-    profile.templateCapture = {
-      ...(profile.templateCapture || {}),
-      status: '等待选课开放',
-      message: '登录会话已保存；当前选课入口尚未开放，开放后进入选课页查询一次即可。',
-      updatedAt: new Date().toISOString()
-    };
-  }
-  saveProfiles(profiles);
+function updateLoginCheck(profileId, value, expectedEntry) {
+  return mutateProfiles(profiles => {
+    const profile = profiles.find(item => item.id === profileId);
+    if (!profile) return false;
+    if (expectedEntry !== undefined && entryKey(profile) !== expectedEntry) return false;
+    profile.loginCheck = { ...(profile.loginCheck || {}), ...value, checkedAt: new Date().toISOString() };
+    if (value.status === '登录有效') profile.sessionOrigin = siteOrigin(profile);
+    if (value.status === '登录有效' && value.selectionAvailable === false && !hasCapturedTemplate(profile)) {
+      profile.templateCapture = {
+        ...(profile.templateCapture || {}),
+        status: '等待选课开放',
+        message: '登录会话已保存；当前选课入口尚未开放，开放后进入选课页查询一次即可。',
+        updatedAt: new Date().toISOString()
+      };
+    }
+    return true;
+  }).catch(() => false);
 }
 async function pageHasLoginForm(page) {
   for (const frame of page.frames()) {
@@ -677,15 +859,41 @@ function persistAuthenticatedInspectorSession(entry, profile, context, stateFile
     const hadLoginStep = entry.loginFormSeen || Boolean(entry.lastLoginFill && entry.lastLoginFill.formDetected) || hasUsableSession(profile);
     if (!hadLoginStep || looksLikeLoginPage('', currentUrl)) return false;
     const available = typeof selectionAvailable === 'boolean' ? selectionAvailable : /\/xsxk\//.test(currentUrl);
-    await context.storageState({ path: stateFile });
-    profile.sessionOrigin = siteOrigin(profile);
-    entry.loginSessionCaptured = true;
-    updateLoginCheck(profile.id, {
-      status: '登录有效',
-      message: available ? '登录会话已保存，并已进入选课页面。' : '登录会话已保存；选课入口暂未开放。',
-      selectionAvailable: available
-    });
-    return true;
+    const tempState = tempStatePath(stateFile, 'persist');
+    let stateSaved = false;
+    try { await context.storageState({ path: tempState }); stateSaved = true; } catch {}
+    try {
+      if (!stateSaved) return false;
+      const applied = await mutateProfiles(profiles => {
+        const target = profiles.find(item => item.id === profile.id);
+        if (!target || inspectors.get(profile.id) !== entry || entryKey(target) !== entryKey(profile)) return false;
+        try { replaceFileSync(tempState, stateFile); } catch { return false; }
+        const now = new Date().toISOString();
+        target.loginCheck = {
+          status: '登录有效',
+          message: available ? '登录会话已保存，并已进入选课页面。' : '登录会话已保存；选课入口暂未开放。',
+          selectionAvailable: available,
+          checkedAt: now
+        };
+        target.sessionOrigin = siteOrigin(target);
+        if (available === false && !hasCapturedTemplate(target)) {
+          target.templateCapture = {
+            ...(target.templateCapture || {}),
+            status: '等待选课开放',
+            message: '登录会话已保存；当前选课入口尚未开放，开放后进入选课页查询一次即可。',
+            updatedAt: now
+          };
+        }
+        return true;
+      });
+      if (applied) {
+        profile.sessionOrigin = siteOrigin(profile);
+        entry.loginSessionCaptured = true;
+      }
+      return applied;
+    } finally {
+      try { fs.rmSync(tempState, { force: true }); } catch {}
+    }
   })().finally(() => {
     if (entry.sessionPersistPromise === promise) entry.sessionPersistPromise = null;
   });
@@ -715,8 +923,10 @@ async function attemptAutomaticQuery(entry, profile, page) {
     }
     updateTemplateCapture(profile.id, { status: '已自动点击查询，等待记录' });
     const timeout = setTimeout(() => {
-      const current = listProfiles().find(item => item.id === profile.id);
-      if (current && !hasCapturedTemplate(current)) updateTemplateCapture(profile.id, { status: '需要手动查询', message: '自动查询没有记录到课程请求，请在选课页面手动点一次查询。' });
+      try {
+        const current = listProfiles().find(item => item.id === profile.id);
+        if (current && !hasCapturedTemplate(current)) updateTemplateCapture(profile.id, { status: '需要手动查询', message: '自动查询没有记录到课程请求，请在选课页面手动点一次查询。' });
+      } catch {}
     }, 8000);
     timeout.unref();
   } catch {
@@ -752,6 +962,8 @@ async function fillSavedLogin(page, profile, options = {}) {
             'input[name*="password" i]', 'input[name*="pwd" i]',
             'input[id*="password" i]', 'input[id*="pwd" i]'
           ]);
+          const passwordInputs = [...document.querySelectorAll('input[type="password"]')].filter(usable);
+          if (passwordInput && passwordInputs.length > 1) return { filled: false, formDetected: true };
           const usernameInput = pick([
             'input[name="yhm"]', 'input[name="username"]', 'input[name="userName"]',
             'input[id="yhm"]', 'input[id="username"]', 'input[id="userName"]', 'input[id="account"]',
@@ -873,7 +1085,21 @@ function loginFillResult(loginFill) {
     loginHint: loginFill.formDetected && !loginFill.filled ? '\u8fd9\u4e2a\u6559\u52a1\u767b\u5f55\u9875\u672a\u8bc6\u522b\u5230\u5e10\u53f7\u8f93\u5165\u6846\uff0c\u8bf7\u624b\u52a8\u767b\u5f55\u3002' : ''
   };
 }
+function prepareCapturedTemplates(profile, templates, query, overwriteCtx) {
+  const store = templates && typeof templates === 'object' ? templates : {};
+  if (store.query && String(store.query.kklxdm || '') !== String(query.kklxdm || '')) {
+    delete store.ctx;
+    delete store.submit;
+    delete store.xkkz;
+  }
+  store.query = { ...query };
+  if (query.bh_id && (overwriteCtx || !store.ctx)) store.ctx = { ...query };
+  store.capturedAt = new Date().toISOString();
+  return store;
+}
 async function openSelectionPageInternal(profile) {
+  const currentProfile = listProfiles().find(item => item.id === profile.id);
+  if (!currentProfile || entryKey(currentProfile) !== entryKey(profile)) throw new Error('选课地址已变更，请重新点击“启动”。');
   const existing = inspectors.get(profile.id);
   if (existing) {
     if (existing.page && !existing.page.isClosed()) {
@@ -892,9 +1118,16 @@ async function openSelectionPageInternal(profile) {
   const stateFile = path.join(runtimeDir(profile), 'state.json');
   fs.mkdirSync(runtimeDir(profile), { recursive: true });
   const browser = await playwright.chromium.launch({ headless: process.env.DASHBOARD_TEST_HEADLESS === '1' });
+  const currentAfterLaunch = listProfiles().find(item => item.id === profile.id);
+  if (!currentAfterLaunch || entryKey(currentAfterLaunch) !== entryKey(profile)) {
+    try { await browser.close(); } catch {}
+    throw new Error('选课地址已变更，请重新点击“启动”。');
+  }
   const entry = { browser, page: null, autoQueryAttempted: false, loginFillPromise: null, sessionPersistPromise: null, loginFormSeen: false, loginSessionCaptured: false, lastLoginFill: emptyLoginFill(), navigationWarning: '' };
   inspectors.set(profile.id, entry);
-  browser.on('disconnected', () => inspectors.delete(profile.id));
+  browser.on('disconnected', () => {
+    if (inspectors.get(profile.id) === entry) inspectors.delete(profile.id);
+  });
   try {
     const context = await browser.newContext(hasUsableSession(profile) ? { storageState: stateFile } : {});
     const page = await context.newPage();
@@ -924,20 +1157,35 @@ async function openSelectionPageInternal(profile) {
         sessionTimer.unref();
       }
     });
-    page.on('request', async request => {
+    context.on('request', async request => {
       try {
+        if (inspectors.get(profile.id) !== entry) return;
         if (!sameOrigin(request.url(), profile.base) || !/PartDisplay/.test(request.url()) || !request.postData()) return;
         const query = requestParams.qsParse(request.postData());
-        const templatesFile = path.join(runtimeDir(profile), 'templates.json');
-        const templates = hasCapturedTemplate(profile) ? (readJson(templatesFile, {}) || {}) : {};
-        templates.query = query;
-        if (!templates.ctx && query.bh_id) templates.ctx = { ...query };
-        templates.capturedAt = new Date().toISOString();
-        writeJson(templatesFile, templates);
-        await context.storageState({ path: stateFile });
-        profile.templateEntry = entryKey(profile);
-        profile.sessionOrigin = siteOrigin(profile);
-        updateTemplateCapture(profile.id, { status: '已记录', message: '已自动记录选课页面的查询参数。' });
+        const expectedEntry = entryKey(profile);
+        const tempState = tempStatePath(stateFile, 'capture');
+        let stateSaved = false;
+        try { await context.storageState({ path: tempState }); stateSaved = true; } catch {}
+        try {
+          await mutateProfiles(profiles => {
+            const saved = profiles.find(item => item.id === profile.id);
+            if (!saved || inspectors.get(profile.id) !== entry || entryKey(saved) !== expectedEntry) return false;
+            const templatesFile = path.join(runtimeDir(saved), 'templates.json');
+            const templates = hasCapturedTemplate(saved) ? (readJson(templatesFile, {}) || {}) : {};
+            prepareCapturedTemplates(saved, templates, query, false);
+            writeJson(templatesFile, templates);
+            if (stateSaved) {
+              try { replaceFileSync(tempState, stateFile); saved.sessionOrigin = siteOrigin(saved); } catch {}
+            }
+            saved.templateEntry = entryKey(saved);
+            saved.templateCapture = { status: '已记录', message: '已自动记录选课页面的查询参数。', updatedAt: new Date().toISOString() };
+            delete saved.precheck;
+            if (saved.routeDiscovery && !saved.routeDiscovery.verifiedAt) delete saved.routeDiscovery;
+            return true;
+          });
+        } finally {
+          try { fs.rmSync(tempState, { force: true }); } catch {}
+        }
       } catch {}
     });
     const opened = await navigateWithSavedLogin(entry, profile, profile.base + profile.indexPath + '?gnmkdm=' + profile.gnmkdm + '&layout=default');
@@ -971,41 +1219,66 @@ async function openSelectionPage(profile) {
   }
 }
 async function discoverSelectionRoute(profile) {
+  const expectedEntry = entryKey(profile);
+  const currentProfile = listProfiles().find(item => item.id === profile.id);
+  if (!currentProfile || entryKey(currentProfile) !== expectedEntry) throw new Error('选课地址已变更，请重新识别选课入口。');
   await closeInspection(profile.id);
-  const profiles = listProfiles();
-  const savedProfile = profiles.find(item => item.id === profile.id);
-  if (savedProfile) {
+  const marked = await mutateProfiles(profiles => {
+    const savedProfile = profiles.find(item => item.id === profile.id);
+    if (!savedProfile || entryKey(savedProfile) !== expectedEntry) return false;
     savedProfile.routeDiscovery = { status: '等待真实选课查询', startedAt: new Date().toISOString() };
-    saveProfiles(profiles);
-  }
+    return true;
+  });
+  if (!marked) throw new Error('选课地址已变更，请重新识别选课入口。');
   const stateFile = path.join(runtimeDir(profile), 'state.json');
   fs.mkdirSync(runtimeDir(profile), { recursive: true });
-  const browser = await playwright.chromium.launch({ headless: process.env.DASHBOARD_TEST_HEADLESS === '1' });
-  const entry = { browser, page: null, loginFillPromise: null, sessionPersistPromise: null, loginFormSeen: false, loginSessionCaptured: false, lastLoginFill: emptyLoginFill(), navigationWarning: '' };
-  inspectors.set(profile.id, entry);
-  browser.on('disconnected', () => {
-    inspectors.delete(profile.id);
-    const saved = listProfiles().find(item => item.id === profile.id);
-    if (saved && saved.routeDiscovery && !saved.routeDiscovery.verifiedAt) {
-      saved.routeDiscovery = { ...saved.routeDiscovery, status: '识别已停止', message: '浏览器已关闭，尚未记录到选课查询；请重新识别后在选课页点一次查询。', updatedAt: new Date().toISOString() };
-      saveProfiles(listProfiles().map(item => item.id === saved.id ? saved : item));
-    }
-  });
+  let routeWaitTimer = null;
+  let discoveryTimer = null;
+  let entry = null;
+  const clearDiscoveryTimers = () => {
+    if (routeWaitTimer) { clearTimeout(routeWaitTimer); routeWaitTimer = null; }
+    if (discoveryTimer) { clearTimeout(discoveryTimer); discoveryTimer = null; }
+    if (entry) { entry.routeWaitTimer = null; entry.discoveryTimer = null; }
+  };
+  let browser = null;
   try {
+    browser = await playwright.chromium.launch({ headless: process.env.DASHBOARD_TEST_HEADLESS === '1' });
+    const currentAfterLaunch = listProfiles().find(item => item.id === profile.id);
+    if (!currentAfterLaunch || entryKey(currentAfterLaunch) !== expectedEntry) {
+      try { await browser.close(); } catch {}
+      throw new Error('选课地址已变更，请重新识别选课入口。');
+    }
+    entry = { browser, page: null, loginFillPromise: null, sessionPersistPromise: null, loginFormSeen: false, loginSessionCaptured: false, lastLoginFill: emptyLoginFill(), navigationWarning: '', routeWaitTimer: null, discoveryTimer: null, isRouteDiscovery: true };
+    inspectors.set(profile.id, entry);
+    browser.on('disconnected', () => {
+      const isCurrent = inspectors.get(profile.id) === entry;
+      if (isCurrent) inspectors.delete(profile.id);
+      clearDiscoveryTimers();
+      if (!isCurrent) return;
+      mutateProfiles(profiles => {
+        const saved = profiles.find(item => item.id === profile.id);
+        if (!saved || entryKey(saved) !== expectedEntry || !saved.routeDiscovery || saved.routeDiscovery.verifiedAt) return false;
+        saved.routeDiscovery = { ...saved.routeDiscovery, status: '识别已停止', message: '浏览器已关闭，尚未记录到选课查询；请重新识别后在选课页点一次查询。', updatedAt: new Date().toISOString() };
+        return true;
+      }).catch(() => {});
+    });
+    discoveryTimer = setTimeout(() => {
+      discoveryTimer = null;
+      if (entry) entry.discoveryTimer = null;
+      if (inspectors.get(profile.id) !== entry) return;
+      mutateProfiles(profiles => {
+        const saved = profiles.find(item => item.id === profile.id);
+        if (!saved || entryKey(saved) !== expectedEntry || !saved.routeDiscovery || saved.routeDiscovery.verifiedAt) return false;
+        if (saved.routeDiscovery.status !== '等待真实选课查询') return false;
+        saved.routeDiscovery = { ...saved.routeDiscovery, status: '识别已超时', message: '选课入口识别已超时，请重新点击“重新识别选课入口”，并在打开的窗口里进入选课页点一次查询。', updatedAt: new Date().toISOString() };
+        return true;
+      }).catch(() => {});
+    }, ROUTE_DISCOVERY_TIMEOUT_MS);
+    discoveryTimer.unref();
+    entry.discoveryTimer = discoveryTimer;
     const context = await browser.newContext(hasUsableSession(profile) ? { storageState: stateFile } : {});
     const page = await context.newPage();
     entry.page = page;
-    page.on('domcontentloaded', () => {
-      if (inspectors.get(profile.id) !== entry) return;
-      beginSavedLoginFill(entry, page, profile, { maxAttempts: 24, autoSubmit: false }).catch(() => {});
-      const sessionTimer = setTimeout(() => persistAuthenticatedInspectorSession(entry, profile, context, stateFile).catch(() => {}), 900);
-      sessionTimer.unref();
-    });
-    page.on('response', response => {
-      if (!response.ok() || !sameOrigin(response.url(), profile.base)) return;
-      const sessionTimer = setTimeout(() => persistAuthenticatedInspectorSession(entry, profile, context, stateFile, /\/xsxk\//.test(response.url()) ? true : undefined).catch(() => {}), 500);
-      sessionTimer.unref();
-    });
     let discovered = false;
     let candidate = null;
     const recordRoute = url => {
@@ -1016,36 +1289,76 @@ async function discoverSelectionRoute(profile) {
       if (!code || !target.pathname.includes('/xsxk/')) return;
       candidate = { indexPath: target.pathname, gnmkdm: code };
     };
+    const armRouteWait = () => {
+      if (!candidate || routeWaitTimer) return;
+      routeWaitTimer = setTimeout(() => {
+        routeWaitTimer = null;
+        if (entry) entry.routeWaitTimer = null;
+        if (inspectors.get(profile.id) !== entry) return;
+        mutateProfiles(profiles => {
+          const saved = profiles.find(item => item.id === profile.id);
+          if (!saved || entryKey(saved) !== expectedEntry || !saved.routeDiscovery || saved.routeDiscovery.verifiedAt || saved.routeDiscovery.status !== '等待真实选课查询') return false;
+          saved.routeDiscovery = { ...saved.routeDiscovery, status: '需要手动查询', message: '已进入选课页，但尚未记录到课程查询；请点一次查询。', updatedAt: new Date().toISOString() };
+          return true;
+        }).catch(() => {});
+      }, 15000);
+      routeWaitTimer.unref();
+      if (entry) entry.routeWaitTimer = routeWaitTimer;
+    };
+    const attachPage = targetPage => {
+      if (targetPage === page) {
+        targetPage.on('domcontentloaded', () => {
+          if (inspectors.get(profile.id) !== entry) return;
+          beginSavedLoginFill(entry, targetPage, profile, { maxAttempts: 24, autoSubmit: false }).catch(() => {});
+          const sessionTimer = setTimeout(() => persistAuthenticatedInspectorSession(entry, profile, context, stateFile).catch(() => {}), 900);
+          sessionTimer.unref();
+        });
+      }
+      targetPage.on('framenavigated', frame => {
+        if (frame !== targetPage.mainFrame() || inspectors.get(profile.id) !== entry) return;
+        recordRoute(frame.url());
+        armRouteWait();
+      });
+    };
+    attachPage(page);
+    context.on('page', targetPage => { if (targetPage !== page) attachPage(targetPage); });
+    context.on('response', response => {
+      if (inspectors.get(profile.id) !== entry) return;
+      if (!response.ok() || !sameOrigin(response.url(), profile.base)) return;
+      const sessionTimer = setTimeout(() => persistAuthenticatedInspectorSession(entry, profile, context, stateFile, /\/xsxk\//.test(response.url()) ? true : undefined).catch(() => {}), 500);
+      sessionTimer.unref();
+    });
     const saveCandidate = async query => {
-      if (discovered || !candidate) return;
+      if (discovered || !candidate || inspectors.get(profile.id) !== entry) return;
       discovered = true;
+      clearDiscoveryTimers();
       const route = { ...candidate };
-      const all = listProfiles();
-      const saved = all.find(item => item.id === profile.id);
-      if (saved) {
-        setSelectionEntry(saved, { base: saved.base, ...route });
-        const templatesFile = path.join(runtimeDir(saved), 'templates.json');
-        const templates = hasCapturedTemplate(saved) ? (readJson(templatesFile, {}) || {}) : {};
-        if (templates.query && String(templates.query.kklxdm || '') !== String(query.kklxdm)) {
-          delete templates.ctx;
-          delete templates.submit;
-          delete templates.xkkz;
-        }
-        templates.query = { ...query };
-        if (query.bh_id) templates.ctx = { ...query };
-        templates.capturedAt = new Date().toISOString();
-        writeJson(templatesFile, templates);
-        try {
-          await context.storageState({ path: stateFile });
-          saved.sessionOrigin = siteOrigin(saved);
-        } catch {}
-        saved.templateEntry = entryKey(saved);
-        saved.templateCapture = { status: '已记录', message: '已记录当前选课入口的查询参数。', updatedAt: new Date().toISOString() };
-        saved.routeDiscovery = {
-          status: '入口已确认', verifiedAt: new Date().toISOString(),
-          indexPath: route.indexPath, gnmkdm: route.gnmkdm, kklxdm: String(query.kklxdm)
-        };
-        saveProfiles(all);
+      const tempState = tempStatePath(stateFile, 'discover');
+      let stateSaved = false;
+      try { await context.storageState({ path: tempState }); stateSaved = true; } catch {}
+      try {
+        await mutateProfiles(profiles => {
+          const saved = profiles.find(item => item.id === profile.id);
+          if (!saved || inspectors.get(profile.id) !== entry || entryKey(saved) !== expectedEntry) return false;
+          setSelectionEntry(saved, { base: saved.base, ...route });
+          const templatesFile = path.join(runtimeDir(saved), 'templates.json');
+          const templates = hasCapturedTemplate(saved) ? (readJson(templatesFile, {}) || {}) : {};
+          prepareCapturedTemplates(saved, templates, query, true);
+          writeJson(templatesFile, templates);
+          if (stateSaved) {
+            try { replaceFileSync(tempState, stateFile); saved.sessionOrigin = siteOrigin(saved); } catch {}
+          }
+          saved.templateEntry = entryKey(saved);
+          saved.templateCapture = { status: '已记录', message: '已记录当前选课入口的查询参数。', updatedAt: new Date().toISOString() };
+          saved.routeDiscovery = {
+            status: '入口已确认', verifiedAt: new Date().toISOString(),
+            indexPath: route.indexPath, gnmkdm: route.gnmkdm, kklxdm: String(query.kklxdm)
+          };
+          delete saved.precheck;
+          return true;
+        });
+      } finally {
+        try { fs.rmSync(tempState, { force: true }); } catch {}
       }
       try {
         await page.evaluate(text => {
@@ -1060,32 +1373,23 @@ async function discoverSelectionRoute(profile) {
         }, '选课入口已确认并保存：' + route.indexPath + ' · ' + route.gnmkdm);
       } catch {}
     };
-    let routeWaitTimer = null;
-    page.on('framenavigated', frame => {
-      if (frame !== page.mainFrame()) return;
-      recordRoute(frame.url());
-      if (candidate && !routeWaitTimer) {
-        routeWaitTimer = setTimeout(() => {
-          const saved = listProfiles().find(item => item.id === profile.id);
-          if (saved && saved.routeDiscovery && !saved.routeDiscovery.verifiedAt && saved.routeDiscovery.status !== '保存失败') {
-            saved.routeDiscovery = { ...saved.routeDiscovery, status: '需要手动查询', message: '已进入选课页，但尚未记录到课程查询；请点一次查询。', updatedAt: new Date().toISOString() };
-            saveProfiles(listProfiles().map(item => item.id === saved.id ? saved : item));
-          }
-        }, 15000);
-        routeWaitTimer.unref();
-      }
-    });
-    page.on('request', request => {
+    context.on('request', request => {
       try {
+        if (inspectors.get(profile.id) !== entry) return;
         if (!sameOrigin(request.url(), profile.base) || !/PartDisplay/.test(request.url()) || !request.postData()) return;
+        let referer = '';
+        try { referer = request.headers()['referer'] || ''; } catch {}
+        if (referer) { recordRoute(referer); armRouteWait(); }
         const query = requestParams.qsParse(request.postData());
         if (query.kklxdm && (query.xkxnm || query.xkxqm || query.bh_id)) saveCandidate(query).catch(() => {
           try {
-            const profiles = listProfiles();
-            const saved = profiles.find(item => item.id === profile.id);
-            if (!saved) return;
-            saved.routeDiscovery = { status: '保存失败', message: '记录选课查询参数失败，请检查本机磁盘空间后重新识别。', updatedAt: new Date().toISOString() };
-            saveProfiles(profiles);
+            discovered = false;
+            mutateProfiles(profiles => {
+              const saved = profiles.find(item => item.id === profile.id);
+              if (!saved || entryKey(saved) !== expectedEntry || inspectors.get(profile.id) !== entry) return false;
+              saved.routeDiscovery = { status: '保存失败', message: '记录选课查询参数失败，请检查本机磁盘空间后重新识别。', updatedAt: new Date().toISOString() };
+              return true;
+            }).catch(() => {});
           } catch {}
         });
       } catch {}
@@ -1098,7 +1402,14 @@ async function discoverSelectionRoute(profile) {
       message: '请在浏览器中登录并从学校菜单进入选课页，再点一次查询；检测到真实选课请求后会自动保存入口。'
     };
   } catch (error) {
-    await closeInspection(profile.id);
+    clearDiscoveryTimers();
+    if (entry && inspectors.get(profile.id) === entry) await closeInspection(profile.id);
+    await mutateProfiles(profiles => {
+      const saved = profiles.find(item => item.id === profile.id);
+      if (!saved || entryKey(saved) !== expectedEntry || !saved.routeDiscovery || saved.routeDiscovery.verifiedAt) return false;
+      saved.routeDiscovery = { ...saved.routeDiscovery, status: '识别已停止', message: '打开识别窗口失败或识别过程中断，请检查网络后重新点击“重新识别选课入口”。', updatedAt: new Date().toISOString() };
+      return true;
+    }).catch(() => {});
     throw error;
   }
 }
@@ -1108,10 +1419,14 @@ function teachingClassIssue(profile) {
   if (/\s/.test(value)) return '教学班 ID 中包含空格，请删除空格后再启动。';
   return '';
 }
+function selectionEntryIssue(profile) {
+  if (!profile.base || !profile.indexPath || !profile.gnmkdm) return '请先粘贴完整选课页网址，并点击“解析并应用网址”。';
+  return '';
+}
 function hasCourseTarget(profile) {
   return !teachingClassIssue(profile);
 }
-function startAllProfiles(dryRun, gapSec) {
+async function startAllProfiles(dryRun, gapSec) {
   const all = listProfiles();
   const gapMs = Math.round(Math.max(0.5, Math.min(60, Number(gapSec) || 2)) * 1000);
   let started = 0;
@@ -1119,19 +1434,21 @@ function startAllProfiles(dryRun, gapSec) {
   let skipped = 0;
   const ordered = all.slice().sort((a, b) => Number(a.startOrder || 0) - Number(b.startOrder || 0));
   for (const profile of ordered) {
-    if (!hasCourseTarget(profile) || hasStaleRuntime(profile)) { skipped++; continue; }
+    if (!hasCourseTarget(profile) || hasStaleRuntime(profile) || selectionEntryIssue(profile)) { skipped++; continue; }
     if (running.has(profile.id) || scheduled.has(profile.id)) { alreadyRunning++; continue; }
     const delay = started * gapMs;
     if (delay) {
-      const timer = setTimeout(() => { scheduled.delete(profile.id); start(profile, Boolean(dryRun)); }, delay);
+      const timer = setTimeout(() => startScheduledProfile(profile.id, dryRun, false), delay);
       scheduled.set(profile.id, timer);
-    } else start(profile, Boolean(dryRun));
+    } else {
+      const ok = await startLocked(profile.id, Boolean(dryRun), false);
+      if (!ok) { skipped++; continue; }
+    }
     started++;
   }
-  saveProfiles(all);
   return { started, alreadyRunning, skipped, gapSec: gapMs / 1000 };
 }
-function startReadyProfiles(dryRun, gapSec) {
+async function startReadyProfiles(dryRun, gapSec) {
   const all = listProfiles();
   const gapMs = Math.round(Math.max(0.5, Math.min(60, Number(gapSec) || 2)) * 1000);
   let started = 0; let alreadyRunning = 0; let notReady = 0;
@@ -1139,25 +1456,68 @@ function startReadyProfiles(dryRun, gapSec) {
     if (!isProfileReady(profile)) { notReady++; continue; }
     if (running.has(profile.id) || scheduled.has(profile.id)) { alreadyRunning++; continue; }
     const delay = started * gapMs;
-    if (delay) { const timer = setTimeout(() => { scheduled.delete(profile.id); start(profile, Boolean(dryRun)); }, delay); scheduled.set(profile.id, timer); }
-    else start(profile, Boolean(dryRun));
+    if (delay) { const timer = setTimeout(() => startScheduledProfile(profile.id, dryRun, true), delay); scheduled.set(profile.id, timer); }
+    else {
+      const ok = await startLocked(profile.id, Boolean(dryRun), true);
+      if (!ok) { notReady++; continue; }
+    }
     started++;
   }
   return { started, alreadyRunning, notReady, gapSec: gapMs / 1000 };
+}
+function startLocked(id, dryRunOverride, requireReady) {
+  return withProfilesLock(() => {
+    const profiles = readProfilesStrict();
+    const profile = profiles.find(item => item.id === id);
+    if (!profile) return false;
+    if (!hasCourseTarget(profile) || hasStaleRuntime(profile) || selectionEntryIssue(profile)) return false;
+    if (requireReady && !isProfileReady(profile)) return false;
+    if (running.has(id)) return false;
+    start(profile, dryRunOverride);
+    return true;
+  });
+}
+async function startScheduledProfile(id, dryRun, requireReady) {
+  scheduled.delete(id);
+  try {
+    await startLocked(id, Boolean(dryRun), requireReady);
+  } catch (error) {
+    const message = String(error && error.message || error);
+    console.error('计划启动失败: ' + message);
+    try {
+      const newline = String.fromCharCode(10);
+      appendManagedLog(path.join(runtimeDir(id), 'grab.log'), newline + '[控制台] 计划启动失败: ' + message + newline);
+    } catch {}
+  }
 }
 function start(profile, dryRunOverride) {
   const timer = scheduled.get(profile.id);
   if (timer) { clearTimeout(timer); scheduled.delete(profile.id); }
   if (running.has(profile.id)) return;
   const dir = writeRuntime(profile, dryRunOverride);
-  const env = { ...process.env, NODE_PATH: path.join(ROOT, 'node_modules') + (process.env.NODE_PATH ? ';' + process.env.NODE_PATH : '') };
+  const logFile = path.join(dir, 'grab.log');
+  const newline = String.fromCharCode(10);
+  try {
+    if (fs.existsSync(logFile)) {
+      const previousLog = path.join(dir, 'grab.prev.log');
+      try { fs.rmSync(previousLog, { force: true }); } catch {}
+      try { fs.renameSync(logFile, previousLog); } catch { try { fs.writeFileSync(logFile, '', 'utf8'); } catch {} }
+    }
+    fs.writeFileSync(logFile, '[控制台] 启动（' + (dryRunOverride === undefined ? (profile.dryRun ? '干跑' : '实跑') : (dryRunOverride ? '干跑' : '实跑')) + '）' + newline, 'utf8');
+  } catch {}
+  const env = { ...process.env, NODE_PATH: path.join(ROOT, 'node_modules') + (process.env.NODE_PATH ? ';' + process.env.NODE_PATH : ''), DASHBOARD_PARENT_PID: String(process.pid) };
   const child = spawn(process.execPath, ['grab.js'], { cwd: dir, env, windowsHide: false });
   running.set(profile.id, child);
-  const logFile = path.join(dir, 'grab.log');
   const append = chunk => appendManagedLog(logFile, chunk);
   child.stdout.on('data', append); child.stderr.on('data', append);
-  child.on('error', e => append(`\n启动失败: ${e.message}\n`));
-  child.on('exit', (code, signal) => { append(`\n[控制台] 已停止（${signal || `退出码 ${code}`}）\n`); running.delete(profile.id); });
+  child.on('error', e => {
+    append(newline + '启动失败: ' + e.message + newline);
+    if (running.get(profile.id) === child) running.delete(profile.id);
+  });
+  child.on('exit', (code, signal) => {
+    append(newline + '[控制台] 已停止（' + (signal || ('退出码 ' + code)) + '）' + newline);
+    if (running.get(profile.id) === child) running.delete(profile.id);
+  });
 }
 function stop(id) {
   const timer = scheduled.get(id);
@@ -1209,7 +1569,7 @@ function credentialField(p,k,label,type){return '<div><label>'+label+'</label><i
 function passwordField(p){return '<div><label>\u6559\u52a1\u5bc6\u7801</label><input type="password" autocomplete="current-password" data-k="loginPassword" value="" placeholder="'+(p.hasLoginPassword?'\u5df2\u4fdd\u5b58\uff1b\u7559\u7a7a\u4e0d\u4fee\u6539':'\u8bf7\u8f93\u5165\u5bc6\u7801')+'"></div>'}
 function formatCheckTime(value){if(!value)return '';const time=new Date(value);return Number.isNaN(time.getTime())?'':time.toLocaleString('zh-CN',{hour12:false})}
 
-async function load(){await flushPendingAutoSaves();let ps=await api('/api/profiles');let overview=document.querySelector('#overview'),root=document.querySelector('#profiles');let matched=ps.filter(p=>p.precheckStatus==='匹配成功').length,login=ps.filter(p=>p.readiness==='需要登录').length,missing=ps.filter(p=>p.readiness==='缺少教学班 ID').length,ready=ps.filter(p=>p.readiness==='可启动').length,other=ps.length-ready-login-missing;const issueProfiles=ps.filter(p=>!['可启动','需要登录','缺少教学班 ID'].includes(p.readiness));const issueTitle=issueProfiles.map(p=>p.name+' ('+p.readiness+' / '+p.precheckStatus+')').join('\\\\n');overview.innerHTML='<strong>开抢准备</strong><div class="readiness-grid"><div class="readiness-item ready"><strong>'+ready+'</strong>可启动</div><div class="readiness-item"><strong>'+matched+'</strong>上次匹配</div><div class="readiness-item alert"><strong>'+login+'</strong>需登录</div><div class="readiness-item alert"><strong>'+missing+'</strong>缺少教学班 ID</div><div class="readiness-item'+(issueProfiles.length?' has-details':'')+'"'+(issueTitle?' data-issues="'+esc(issueTitle)+'"':'')+'><strong>'+other+'</strong>待检测/异常</div></div><small>这里显示各档案最近一次保存的预检结果；“匹配成功”只表示当时找到了教学班，不代表当前已经开放选课。点击“预选校验”才会刷新。</small><br><small>“可启动”要求：教学班 ID、登录会话和查询模板齐全，且预选结果为“匹配成功”或“待开放”。</small>';root.innerHTML=ps.map(p=>'<section class="card" data-id="'+p.id+'"><small class="save-state" id="save-'+p.id+'">自动保存完成</small><div class="status '+(p.running?'run':'stop')+'"><span class="status-primary">'+(p.running?'● 运行中':p.scheduled?'● 等待启动':'● 未运行')+'</span><span class="readiness-badge '+(p.readiness==='可启动'?'ready':'')+'">准备：'+esc(p.readiness)+'</span><span class="login-badge">登录：'+esc(p.loginCheck.status||'未检测')+'</span><span>选课：'+esc(p.selectionStatus)+'</span><span>上次预选：'+esc(p.precheckStatus)+(p.precheckCheckedAt?' · '+esc(formatCheckTime(p.precheckCheckedAt)):'')+'</span>'+(p.precheckMessage?'<small>预选说明：'+esc(p.precheckMessage)+'</small>':'')+(p.routeRefreshHint?'<small style="color:#b45309">提示：'+esc(p.routeRefreshHint)+'</small>':'')+(p.readinessDetails&&p.readinessDetails.length?'<small class="readiness-detail">准备说明：'+esc(p.readinessDetails.join('；'))+'</small>':'')+(p.templateCapture?'<small>查询初始化：'+esc(p.templateCapture.status)+(p.templateCapture.message?' · '+esc(p.templateCapture.message):'')+'</small>':'')+(p.routeDiscovery?'<small>入口：'+esc(p.routeDiscovery.status)+(p.routeDiscovery.verifiedAt?' · '+esc(p.routeDiscovery.indexPath)+' · '+esc(p.routeDiscovery.gnmkdm)+' · '+new Date(p.routeDiscovery.verifiedAt).toLocaleString():'')+(p.routeDiscovery.message?' · '+esc(p.routeDiscovery.message):'')+'</small>':'')+'</div><div class="row">'+field(p,'name','档案名称')+credentialField(p,'loginUsername','教务账号','text')+passwordField(p)+field(p,'jxb','教学班 ID / 课程班号')+field(p,'kw','课程关键词（二次确认，可选）')+field(p,'intervalSec','查询间隔（秒）')+field(p,'startOrder','总启动顺序（小值优先）')+'</div><div class="selection-url"><label>完整选课页网址</label><div class="selection-url-row"><input type="url" data-selection-url aria-label="完整选课页网址" value="'+esc(p.base ? p.base+p.indexPath+'?gnmkdm='+encodeURIComponent(p.gnmkdm) : '')+'" placeholder="https://学校域名/xsxk/选课页.html?gnmkdm=功能代码"><button class="secondary" onclick="applySelectionUrl(&quot;'+p.id+'&quot;)">解析并应用网址</button></div><small>仅支持相同逻辑的正方选课页；应用后会自动填写下面的高级设置，并隔离旧地址的登录会话与查询模板。</small></div><details class="advanced"><summary>高级设置：年级过滤、教务入口与功能代码</summary><div class="row">'+field(p,'njdm_id','年级过滤（可留空）')+field(p,'base','教务系统根地址','wide')+field(p,'indexPath','选课页面路径','wide')+field(p,'gnmkdm','功能代码')+'</div></details><label><input type="checkbox" data-k="dryRun" '+(p.dryRun?'checked':'')+' style="width:auto"> 干跑：只检查匹配，不提交选课</label><div class="actions"><button onclick="save(&quot;'+p.id+'&quot;)">保存配置</button><button onclick="start(&quot;'+p.id+'&quot;)">启动</button><button class="secondary" onclick="openPage(&quot;'+p.id+'&quot;)">打开选课页</button><button class="secondary" onclick="discoverPath(&quot;'+p.id+'&quot;)">重新识别选课入口</button><button class="secondary" onclick="precheck(&quot;'+p.id+'&quot;)">预选校验</button><button class="secondary" onclick="stop(&quot;'+p.id+'&quot;)">停止</button><button class="danger" onclick="removeProfile(&quot;'+p.id+'&quot;)">删除账号</button><button class="secondary" onclick="showlog(&quot;'+p.id+'&quot;)">刷新日志</button></div>'+historyHtml(p)+'<pre id="log-'+p.id+'">点击“刷新日志”查看</pre></section>').join('');root.querySelectorAll('[data-k="jxb"]').forEach(input=>updateTeachingClassWarning(input,false))}
+async function load(){await flushPendingAutoSaves();let ps=await api('/api/profiles');let overview=document.querySelector('#overview'),root=document.querySelector('#profiles');let matched=ps.filter(p=>p.precheckStatus==='匹配成功').length,login=ps.filter(p=>p.readiness==='需要登录').length,missing=ps.filter(p=>p.readiness==='缺少教学班 ID').length,ready=ps.filter(p=>p.readiness==='可启动').length,other=ps.length-ready-login-missing;const issueProfiles=ps.filter(p=>!['可启动','需要登录','缺少教学班 ID'].includes(p.readiness));const issueTitle=issueProfiles.map(p=>p.name+' ('+p.readiness+' / '+p.precheckStatus+')').join('\\n');overview.innerHTML='<strong>开抢准备</strong><div class="readiness-grid"><div class="readiness-item ready"><strong>'+ready+'</strong>可启动</div><div class="readiness-item"><strong>'+matched+'</strong>上次匹配</div><div class="readiness-item alert"><strong>'+login+'</strong>需登录</div><div class="readiness-item alert"><strong>'+missing+'</strong>缺少教学班 ID</div><div class="readiness-item'+(issueProfiles.length?' has-details':'')+'"'+(issueTitle?' data-issues="'+esc(issueTitle)+'"':'')+'><strong>'+other+'</strong>待检测/异常</div></div><small>这里显示各档案最近一次保存的预检结果；“匹配成功”只表示当时找到了教学班，不代表当前已经开放选课。点击“预选校验”才会刷新。</small><br><small>“可启动”要求：教学班 ID、登录会话和查询模板齐全，且预选结果为“匹配成功”或“待开放”。</small>';root.innerHTML=ps.map(p=>'<section class="card" data-id="'+p.id+'"><small class="save-state" id="save-'+p.id+'">自动保存完成</small><div class="status '+(p.running?'run':'stop')+'"><span class="status-primary">'+(p.running?'● 运行中':p.scheduled?'● 等待启动':'● 未运行')+'</span><span class="readiness-badge '+(p.readiness==='可启动'?'ready':'')+'">准备：'+esc(p.readiness)+'</span><span class="login-badge">登录：'+esc(p.loginCheck.status||'未检测')+'</span><span>选课：'+esc(p.selectionStatus)+'</span><span>上次预选：'+esc(p.precheckStatus)+(p.precheckCheckedAt?' · '+esc(formatCheckTime(p.precheckCheckedAt)):'')+'</span>'+(p.precheckMessage?'<small>预选说明：'+esc(p.precheckMessage)+'</small>':'')+(p.routeRefreshHint?'<small style="color:#b45309">提示：'+esc(p.routeRefreshHint)+'</small>':'')+(p.readinessDetails&&p.readinessDetails.length?'<small class="readiness-detail">准备说明：'+esc(p.readinessDetails.join('；'))+'</small>':'')+(p.templateCapture?'<small>查询初始化：'+esc(p.templateCapture.status)+(p.templateCapture.message?' · '+esc(p.templateCapture.message):'')+'</small>':'')+(p.routeDiscovery?'<small>入口：'+esc(p.routeDiscovery.status)+(p.routeDiscovery.verifiedAt?' · '+esc(p.routeDiscovery.indexPath)+' · '+esc(p.routeDiscovery.gnmkdm)+' · '+new Date(p.routeDiscovery.verifiedAt).toLocaleString():'')+(p.routeDiscovery.message?' · '+esc(p.routeDiscovery.message):'')+'</small>':'')+'</div><div class="row">'+field(p,'name','档案名称')+credentialField(p,'loginUsername','教务账号','text')+passwordField(p)+field(p,'jxb','教学班 ID / 课程班号')+field(p,'kw','课程关键词（二次确认，可选）')+field(p,'intervalSec','查询间隔（秒）')+field(p,'startOrder','总启动顺序（小值优先）')+'</div><div class="selection-url"><label>完整选课页网址</label><div class="selection-url-row"><input type="url" data-selection-url aria-label="完整选课页网址" value="'+esc(p.base ? p.base+p.indexPath+'?gnmkdm='+encodeURIComponent(p.gnmkdm) : '')+'" placeholder="https://学校域名/xsxk/选课页.html?gnmkdm=功能代码"><button class="secondary" onclick="applySelectionUrl(&quot;'+p.id+'&quot;)">解析并应用网址</button></div><small>仅支持相同逻辑的正方选课页；应用后会自动填写下面的高级设置，并隔离旧地址的登录会话与查询模板。</small></div><details class="advanced"><summary>高级设置：年级过滤、教务入口与功能代码</summary><div class="row">'+field(p,'njdm_id','年级过滤（可留空）')+field(p,'base','教务系统根地址','wide')+field(p,'indexPath','选课页面路径','wide')+field(p,'gnmkdm','功能代码')+'</div></details><label><input type="checkbox" data-k="dryRun" '+(p.dryRun?'checked':'')+' style="width:auto"> 干跑：只检查匹配，不提交选课</label><div class="actions"><button onclick="save(&quot;'+p.id+'&quot;)">保存配置</button><button onclick="start(&quot;'+p.id+'&quot;)">启动</button><button class="secondary" onclick="openPage(&quot;'+p.id+'&quot;)">打开选课页</button><button class="secondary" onclick="discoverPath(&quot;'+p.id+'&quot;)">重新识别选课入口</button><button class="secondary" onclick="precheck(&quot;'+p.id+'&quot;)">预选校验</button><button class="secondary" onclick="stop(&quot;'+p.id+'&quot;)">停止</button><button class="danger" onclick="removeProfile(&quot;'+p.id+'&quot;)">删除账号</button><button class="secondary" onclick="showlog(&quot;'+p.id+'&quot;)">刷新日志</button></div>'+historyHtml(p)+'<pre id="log-'+p.id+'">点击“刷新日志”查看</pre></section>').join('');root.querySelectorAll('[data-k="jxb"]').forEach(input=>updateTeachingClassWarning(input,false))}
 function values(id){let box=document.querySelector('[data-id="'+id+'"]'),o={};box.querySelectorAll('[data-k]').forEach(x=>o[x.dataset.k]=x.type==='checkbox'?x.checked:x.value);return o}
 const autoSaveTimers=new Map(),autoSaveVersions=new Map(),autoSaveRequests=new Map();
 function setSaveState(id,text,state){const el=document.querySelector('#save-'+id);if(!el)return;el.textContent=text;el.className='save-state '+(state||'')}
@@ -1226,7 +1586,7 @@ async function applySelectionUrl(id){const box=document.querySelector('[data-id=
 function showLoginFill(result){if(result.loginAutoFilled){if(result.loginCaptchaDetected)toast('已自动填充教务账号和密码；检测到验证码，请填写后手动点击登录。');else if(result.loginAutoSubmitted)toast('已自动填充并提交教务系统登录。');else toast('已自动填充教务账号和密码，请确认后手动点击登录。')}if(result.loginHint)toast(result.loginHint)}
 async function save(id){return runOperation('正在保存档案配置，请稍候…',()=>saveProfile(id,true))}async function start(id){return runOperation('正在启动该账户，请稍候…',async()=>{await flushAutoSave(id);const result=await api('/api/profiles/'+id+'/start','POST');if(result.initializing){toast(result.message||'正在初始化选课页面。');if(result.warning)toast(result.warning);showLoginFill(result);waitForTemplateCapture(id).catch(()=>{});await load();return}await load()})}
 async function waitForTemplateCapture(id){for(let i=0;i<90;i++){await new Promise(resolve=>setTimeout(resolve,1000));const profiles=await api('/api/profiles');const profile=profiles.find(item=>item.id===id);const capture=profile&&profile.templateCapture;if(!capture)continue;if(capture.status==='已记录'){toast((profile.name||'该档案')+'：已自动记录查询参数。');await load();return}if(capture.status==='等待选课开放'){toast((profile.name||'该档案')+'：'+(capture.message||'登录会话已保存，当前选课入口尚未开放。'));await load();return}if(capture.status==='需要手动查询'){toast((profile.name||'该档案')+'：'+(capture.message||'请在选课页面手动点一次查询。'));await load();return}}}async function openPage(id){return runOperation('正在打开该账户的选课页面，请稍候…',async()=>{await flushAutoSave(id);const result=await api('/api/profiles/'+id+'/open-page','POST');if(result.warning)toast(result.warning);showLoginFill(result);if(!result.alreadyOpen)waitForTemplateCapture(id).catch(()=>{})})}
-async function waitForRouteDiscovery(id){for(let i=0;i<120;i++){await new Promise(resolve=>setTimeout(resolve,1000));const ps=await api('/api/profiles');const p=ps.find(item=>item.id===id);const route=p&&p.routeDiscovery;if(!route)continue;if(route.verifiedAt){toast('选课入口已确认并保存：'+route.indexPath+' · '+route.gnmkdm);await load();return}if(['需要手动查询','识别已停止','保存失败'].includes(route.status)){toast((p.name||'该档案')+'：'+(route.message||'请在选课页点一次查询后重新识别。'));await load();return}}toast('未能确认选课入口，请重新识别后在选课页点一次查询。');await load()}async function discoverPath(id){return runOperation('正在打开页面并识别选课入口，请稍候…',async()=>{await flushAutoSave(id);const r=await api('/api/profiles/'+id+'/discover-path','POST');await load();if(r.warning)toast(r.warning);showLoginFill(r);toast(r.message||'浏览器已打开，请完成登录并进入选课页。');waitForRouteDiscovery(id).catch(()=>{})})}async function precheck(id){return runOperation('正在校验该账户的课程状态，请稍候…',async()=>{await flushAutoSave(id);const result=await api('/api/profiles/'+id+'/precheck','POST');toast('预选校验完成：'+result.status+'。'+(result.message||''));await load()})}
+async function waitForRouteDiscovery(id){for(let i=0;i<150;i++){await new Promise(resolve=>setTimeout(resolve,1000));const ps=await api('/api/profiles');const p=ps.find(item=>item.id===id);const route=p&&p.routeDiscovery;if(!route){await load();return}if(route.verifiedAt){toast('选课入口已确认并保存：'+route.indexPath+' · '+route.gnmkdm);await load();return}if(['需要手动查询','识别已停止','识别已超时','保存失败'].includes(route.status)){toast((p.name||'该档案')+'：'+(route.message||'请在选课页点一次查询后重新识别。'));await load();return}}toast('未能确认选课入口，请重新识别后在选课页点一次查询。');await load()}async function discoverPath(id){return runOperation('正在打开页面并识别选课入口，请稍候…',async()=>{await flushAutoSave(id);const r=await api('/api/profiles/'+id+'/discover-path','POST');await load();if(r.warning)toast(r.warning);showLoginFill(r);toast(r.message||'浏览器已打开，请完成登录并进入选课页。');waitForRouteDiscovery(id).catch(()=>{})})}async function precheck(id){return runOperation('正在校验该账户的课程状态，请稍候…',async()=>{await flushAutoSave(id);const result=await api('/api/profiles/'+id+'/precheck','POST');toast('预选校验完成：'+result.status+'。'+(result.message||''));await load()})}
 async function showReadinessReport(){return runOperation('正在生成开抢前检查报告，请稍候…',async()=>{await flushPendingAutoSaves();const report=await api('/api/readiness-report');const host=document.querySelector('#report-host'),toastHost=document.querySelector('#toast-host');toastHost.replaceChildren();document.body.classList.add('report-open');const rows=report.map(p=>'<tr><td>'+esc(p.name)+'</td><td>'+esc(p.readiness)+'</td><td>'+esc(p.loginStatus)+'</td><td>'+esc(p.precheckStatus)+(p.precheckCheckedAt?'<br><small>'+esc(formatCheckTime(p.precheckCheckedAt))+'</small>':'')+'</td><td>'+esc((p.details||[]).join('；'))+'</td></tr>').join('');host.innerHTML='<div class="report-modal" role="dialog" aria-modal="true"><section class="report-panel"><div class="report-head"><h2>开抢前准备检查报告</h2><button class="secondary report-close" type="button">关闭</button></div><table class="report-table"><thead><tr><th>档案</th><th>准备状态</th><th>登录</th><th>预选（最近一次）</th><th>故障定位</th></tr></thead><tbody>'+rows+'</tbody></table></section></div>';host.querySelector('.report-close').addEventListener('click',()=>{host.textContent='';toastHost.replaceChildren();document.body.classList.remove('report-open')},{once:true})})}
 async function stop(id){return runOperation('正在停止该账户，请稍候…',async()=>{await api('/api/profiles/'+id+'/stop','POST');await load();toast('该账户已停止。')})}
 async function removeProfile(id){if(!confirm('确定删除此账号档案吗？运行中的脚本会停止，并清空该账号保存的会话、密码配置、模板和日志。'))return;return runOperation('正在删除账号档案，请稍候…',async()=>{await flushPendingAutoSaves();await api('/api/profiles/'+id,'DELETE');await load();toast('账号档案已删除。')})}
@@ -1249,15 +1609,15 @@ const server = http.createServer(async (req, res) => {
     }
     if (req.method === 'POST' && url.pathname === '/api/dry-run-all') {
       const options = await body(req);
-      return send(res, 200, setAllDryRun(options.dryRun));
+      return send(res, 200, await setAllDryRun(options.dryRun));
     }
     if (req.method === 'POST' && url.pathname === '/api/start-all') {
       const options = await body(req);
-      return send(res, 200, startAllProfiles(Boolean(options.dryRun), options.gapSec));
+      return send(res, 200, await startAllProfiles(options.dryRun !== false, options.gapSec));
     }
     if (req.method === 'POST' && url.pathname === '/api/start-ready') {
       const options = await body(req);
-      return send(res, 200, startReadyProfiles(Boolean(options.dryRun), options.gapSec));
+      return send(res, 200, await startReadyProfiles(options.dryRun !== false, options.gapSec));
     }
     if (req.method === 'GET' && url.pathname === '/api/profiles') return send(res, 200, listProfiles().map(profileSummary));
     if (req.method === 'GET' && url.pathname === '/api/readiness-report') return send(res, 200, readinessReport());
@@ -1269,62 +1629,123 @@ const server = http.createServer(async (req, res) => {
     }
     if (req.method === 'POST' && url.pathname === '/api/profiles') {
       const p = defaultProfile((await body(req)).name);
-      const all = listProfiles();
-      p.startOrder = nextStartOrder(all);
-      if (all.some(x => x.id === p.id)) p.id += '-' + Date.now();
-      all.push(p);
-      saveProfiles(all);
+      await mutateProfiles(profiles => {
+        p.startOrder = nextStartOrder(profiles);
+        while (profiles.some(x => x.id === p.id)) p.id = profileId();
+        profiles.push(p);
+        return true;
+      });
       return send(res, 201, profileSummary(p));
     }
     const id = parts[2]; const all = listProfiles(); const profile = all.find(x => x.id === id);
     if (!profile) return send(res, 404, {error:'找不到账号档案'});
     if (req.method === 'DELETE' && parts.length === 3) {
-      await closeInspection(id);
-      await stop(id);
-      clearSensitiveRuntimeData(id);
-      all.splice(all.indexOf(profile), 1);
-      saveProfiles(all);
+      await mutateProfiles(profiles => {
+        const index = profiles.findIndex(item => item.id === id);
+        if (index === -1) return false;
+        return (async () => {
+          await closeInspection(id);
+          await stop(id);
+          clearSensitiveRuntimeData(profiles[index]);
+          profiles.splice(index, 1);
+          return true;
+        })();
+      });
       return send(res, 200, {ok:true, runtimeDataCleared:true});
     }
     if (req.method === 'PUT' && parts.length === 3) {
       const updates = await body(req);
-      const previousEntry = entryKey(profile);
-      updateEditableProfile(profile, updates);
-      if (entryKey(profile) !== previousEntry) { await stop(id); await closeInspection(id); }
-      saveProfiles(all);
-      return send(res, 200, profileSummary(profile));
+      let missing = false;
+      await mutateProfiles(async profiles => {
+        const target = profiles.find(item => item.id === id);
+        if (!target) { missing = true; return false; }
+        const previousEntry = entryKey(target);
+        updateEditableProfile(target, updates);
+        if (entryKey(target) !== previousEntry) {
+          await stop(id);
+          await closeInspection(id);
+          try {
+            fs.rmSync(path.join(runtimeDir(target), 'config.json'), { force: true });
+            fs.rmSync(path.join(runtimeDir(target), 'config.json.bak'), { force: true });
+          } catch {}
+        }
+        return true;
+      });
+      if (missing) return send(res, 404, {error:'找不到账号档案'});
+      const updated = listProfiles().find(item => item.id === id);
+      if (!updated) return send(res, 404, {error:'找不到账号档案'});
+      return send(res, 200, profileSummary(updated));
     }
     if (req.method === 'POST' && parts[3] === 'selection-url') {
       const entry = parseSelectionUrl((await body(req)).url);
-      const changed = entryKey(profile) !== selectionUrl(entry);
-      if (changed) {
+      let changed = false;
+      let missing = false;
+      await mutateProfiles(async profiles => {
+        const target = profiles.find(item => item.id === id);
+        if (!target) { missing = true; return false; }
+        changed = entryKey(target) !== selectionUrl(entry);
+        if (!changed) return false;
         await stop(id);
         await closeInspection(id);
-        setSelectionEntry(profile, entry);
-        saveProfiles(all);
-      }
-      return send(res, 200, { changed, ...entry, selectionUrl: selectionUrl(entry), profile: profileSummary(profile) });
+        setSelectionEntry(target, entry);
+        try {
+          fs.rmSync(path.join(runtimeDir(target), 'config.json'), { force: true });
+          fs.rmSync(path.join(runtimeDir(target), 'config.json.bak'), { force: true });
+        } catch {}
+        return true;
+      });
+      if (missing) return send(res, 404, {error:'找不到账号档案'});
+      const updated = listProfiles().find(item => item.id === id);
+      if (!updated) return send(res, 404, {error:'找不到账号档案'});
+      return send(res, 200, { changed, ...entry, selectionUrl: selectionUrl(entry), profile: profileSummary(updated) });
     }
     if (req.method === 'POST' && parts[3] === 'precheck') {
+      const expectedInput = precheckInputKey(profile);
       const result = await precheck(profile);
-      profile.precheck = { ...result, checkedAt: new Date().toISOString() };
-      recordPrecheckLoginState(profile, result);
-      appendProfileHistory(profile, '预选校验', result.status, result.message);
-      saveProfiles(all);
+      let outcome = 'missing';
+      await mutateProfiles(profiles => {
+        const target = profiles.find(item => item.id === id);
+        if (!target) { outcome = 'missing'; return false; }
+        if (precheckInputKey(target) !== expectedInput) { outcome = 'stale'; return false; }
+        target.precheck = { ...result, checkedAt: new Date().toISOString() };
+        recordPrecheckLoginState(target, result);
+        appendProfileHistory(target, '预选校验', result.status, result.message);
+        outcome = 'ok';
+        return true;
+      });
+      if (outcome === 'missing') return send(res, 404, {error:'账号档案已删除，本次预检结果已丢弃。'});
+      if (outcome === 'stale') return send(res, 409, {error:'预检期间档案配置已变化，本次结果已丢弃，请重新预检。'});
       return send(res, 200, result);
     }
     if (req.method === 'POST' && parts[3] === 'discover-path') {
+      const entryIssue = selectionEntryIssue(profile);
+      if (entryIssue) return send(res, 400, {error: entryIssue});
       return send(res, 200, await discoverSelectionRoute(profile));
     }
     if (req.method === 'POST' && parts[3] === 'open-page') {
+      const entryIssue = selectionEntryIssue(profile);
+      if (entryIssue) return send(res, 400, {error: entryIssue});
       return send(res, 200, await openSelectionPage(profile));
     }
     if (req.method === 'POST' && parts[3] === 'start') {
-      const targetIssue = teachingClassIssue(profile);
-      if (targetIssue) return send(res, 400, {error: targetIssue});
-      const needsInitialization = !hasUsableSession(profile) || !hasCapturedTemplate(profile);
-      if (needsInitialization) {
-        const result = await openSelectionPage(profile);
+      const outcome = await withProfilesLock(() => {
+        const profiles = readProfilesStrict();
+        const target = profiles.find(item => item.id === id);
+        if (!target) return { type: 'missing' };
+        const targetIssue = teachingClassIssue(target);
+        if (targetIssue) return { type: 'error', message: targetIssue };
+        const entryIssue = selectionEntryIssue(target);
+        if (entryIssue) return { type: 'error', message: entryIssue };
+        const needsInitialization = !hasUsableSession(target) || !hasCapturedTemplate(target);
+        if (needsInitialization) return { type: 'init', profile: target };
+        if (running.has(id)) return { type: 'started' };
+        start(target);
+        return { type: 'started' };
+      });
+      if (outcome.type === 'missing') return send(res, 404, {error:'找不到账号档案'});
+      if (outcome.type === 'error') return send(res, 400, {error: outcome.message});
+      if (outcome.type === 'init') {
+        const result = await openSelectionPage(outcome.profile);
         return send(res, 200, {
           ok: true,
           initializing: true,
@@ -1332,11 +1753,11 @@ const server = http.createServer(async (req, res) => {
           ...result
         });
       }
-      start(profile); return send(res, 200, {ok:true});
+      return send(res, 200, {ok:true});
     }
-    if (req.method === 'POST' && parts[3] === 'stop') { await stop(id); await closeInspection(id); return send(res, 200, {ok:true}); }
+    if (req.method === 'POST' && parts[3] === 'stop') { await stop(id); await closeInspection(id, { markRouteStopped: true }); return send(res, 200, {ok:true}); }
     if (req.method === 'GET' && parts[3] === 'logs') return send(res, 200, {logs:logs(id)});
     send(res, 404, {error:'未找到接口'});
-  } catch (e) { send(res, 400, {error:e.message}); }
+  } catch (e) { send(res, e && e.statusCode || 400, {error:e.message}); }
 });
 server.listen(PORT, '127.0.0.1', () => console.log(`控制台已启动：http://127.0.0.1:${PORT}`));

@@ -15,7 +15,7 @@ function normalize(value) {
 
 function matchesTeachingClass(course, target) {
   var expected = normalize(target);
-  var candidates = [course.jxb_id, course.jxb, course.jxbmc, course.kch, course.kch_id].map(normalize);
+  var candidates = [course.jxb_id, course.jxb, course.jxbmc].map(normalize);
   if (candidates.indexOf(expected) !== -1) return true;
 
   var compact = expected.replace(/^\([^)]*\)-?/, '');

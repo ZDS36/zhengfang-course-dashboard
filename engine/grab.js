@@ -25,6 +25,29 @@ var params = require('./lib/params');
 var matchLib = require('./lib/match');
 var conflictLib = require('./lib/conflict');
 
+var activeBrowsers = new Set();
+async function launchBrowser(options) {
+  var browser = await playwright.chromium.launch(options);
+  activeBrowsers.add(browser);
+  browser.on('disconnected', function () { activeBrowsers.delete(browser); });
+  return browser;
+}
+var parentPid = Number(process.env.DASHBOARD_PARENT_PID || 0);
+if (parentPid > 0 && parentPid !== process.pid) {
+  var parentWatch = setInterval(function () {
+    var alive = true;
+    try { process.kill(parentPid, 0); } catch (e) { alive = false; }
+    if (alive) return;
+    clearInterval(parentWatch);
+    log('控制台进程已退出，选课脚本随之停止。', 'warn');
+    Promise.all(Array.from(activeBrowsers).map(function (b) {
+      return b.close().catch(function () {});
+    })).then(function () { process.exit(0); }, function () { process.exit(0); });
+    setTimeout(function () { process.exit(0); }, 3000).unref();
+  }, 5000);
+  parentWatch.unref();
+}
+
 var templates = { ctx: null, query: null, submit: null, xkkz: null };
 var state = {
   targets: [],
@@ -141,7 +164,15 @@ function observe(kind, o) {
     log('✓ 上下文 ctx 已采集', 'ok');
   }
   if (kind === 'part') {
+    var previousKklxdm = templates.query && templates.query.kklxdm;
+    if (previousKklxdm && String(o.kklxdm || '') !== String(previousKklxdm)) {
+      delete templates.ctx;
+      delete templates.submit;
+      delete templates.xkkz;
+      log('选课类别已变化，已清除旧类别的上下文、提交模板与 xkkz_id', 'info');
+    }
     templates.query = params.deepCopy(o);
+    if (o.kklxdm) state.kklxdm = String(o.kklxdm);
     log('✓ 查询模板已采集', 'ok');
     if (!templates.ctx && o.bh_id) { templates.ctx = params.deepCopy(o); log('✓ 上下文 ctx 已采集', 'ok'); }
   }
@@ -153,7 +184,7 @@ function observe(kind, o) {
     log('[观察] 页面教学班详情请求参数: ' + JSON.stringify(o), 'dim');
   }
   var xk = params.pickXkkzFromObj(o);
-  if (xk && !templates.xkkz) { templates.xkkz = xk; log('✓ xkkz_id 已采集', 'ok'); }
+  if (xk && String(xk) !== String(templates.xkkz || '')) { templates.xkkz = xk; log('✓ xkkz_id 已采集/更新', 'ok'); }
 }
 
 function attachCapture(page) {
@@ -227,6 +258,8 @@ async function autoFillLogin(page, maxAttempts) {
             'input[name*="password" i]', 'input[name*="pwd" i]',
             'input[id*="password" i]', 'input[id*="pwd" i]'
           ]);
+          var passwordInputs = Array.prototype.slice.call(document.querySelectorAll('input[type="password"]')).filter(usable);
+          if (pw && passwordInputs.length > 1) return { user: false, pass: false };
           if (u && un) setVal(un, u);
           if (p && pw) setVal(pw, p);
           return { user: !!(u && un), pass: !!(p && pw) };
@@ -308,7 +341,7 @@ async function ensureLogin() {
     if (savedTpl.submit) templates.submit = params.deepCopy(savedTpl.submit);
     if (savedTpl.xkkz) templates.xkkz = savedTpl.xkkz;
   }
-  if (!state.kklxdm && templates.query && templates.query.kklxdm) state.kklxdm = String(templates.query.kklxdm);
+  if (templates.query && templates.query.kklxdm) state.kklxdm = String(templates.query.kklxdm);
   if (templates.ctx && templates.query && loadState()) {
     log('发现已保存模板与会话，探测会话有效性…', 'info');
     var rc = await makeRequestContext();
@@ -342,7 +375,7 @@ async function doLogin() {
   log('登录后页面会自动发初始化请求，脚本在后台采集请求参数。', 'info');
   log('检测到模板就绪后，本工具自动进入抢课循环。', 'info');
 
-  var browser = await playwright.chromium.launch({ headless: !!cfg.headless });
+  var browser = await launchBrowser({ headless: !!cfg.headless });
   var st = loadState();
   var context = await browser.newContext(st && st.cookies && st.cookies.length ? { storageState: cfg.stateFile || 'state.json' } : {});
   var page = await context.newPage();
@@ -388,7 +421,7 @@ async function doLogin() {
     process.exit(1);
   }
   log('模板已就绪，保存会话…', 'ok');
-  if (!state.kklxdm && templates.query && templates.query.kklxdm) state.kklxdm = String(templates.query.kklxdm);
+  if (templates.query && templates.query.kklxdm) state.kklxdm = String(templates.query.kklxdm);
   await context.storageState({ path: cfg.stateFile || 'state.json' });
   saveJson(cfg.templatesFile || 'templates.json', templates);
   var rc = await makeRequestContext();
@@ -413,9 +446,22 @@ function markCooldown(course, ms) {
 }
 
 async function doQuery(rc) {
-  var p = params.buildQueryParams(templates, state.kklxdm);
-  var res = await apiPost(rc, '/xsxk/zzxkyzb_cxZzxkYzbPartDisplay.html', p);
-  return (res && res.tmpList) || [];
+  var pageSize = params.QUERY_PAGE_SIZE || 50;
+  var all = [];
+  var previousSignature = '';
+  for (var page = 1; page <= 10; page++) {
+    var res = await apiPost(rc, '/xsxk/zzxkyzb_cxZzxkYzbPartDisplay.html', params.buildQueryParams(templates, state.kklxdm, page));
+    var list = res && Array.isArray(res.tmpList) ? res.tmpList : (Array.isArray(res) ? res : []);
+    if (!list.length) break;
+    var signature = list.length + '|' +
+      String((list[0] && (list[0].jxb_id || list[0].kch)) || '') + '|' +
+      String((list[list.length - 1] && (list[list.length - 1].jxb_id || list[list.length - 1].kch)) || '');
+    if (page > 1 && signature === previousSignature) break;
+    previousSignature = signature;
+    all = all.concat(list);
+    if (list.length < pageSize) break;
+  }
+  return all;
 }
 
 async function scanOnce(rc) {
@@ -521,7 +567,8 @@ async function selectFlow(rc, course) {
   await handleSubmitResult(rc, course, detail, res);
 }
 
-async function handleSubmitResult(rc, course, detail, res) {
+async function handleSubmitResult(rc, course, detail, res, options) {
+  var allowDrop = !(options && options.allowDrop === false);
   var kchKey = String(course.kch || course.kch_id);
   var desc = '[' + (course.kch || course.kch_id) + '] ' + course.kcmc;
   var flag = res && (res.flag != null ? String(res.flag) : '');
@@ -549,7 +596,14 @@ async function handleSubmitResult(rc, course, detail, res) {
   } else {
     log('[失败] ' + desc + (msg ? ' - ' + msg : ' - flag=' + flag), 'err');
     if (/冲突/.test(msg)) {
-      await conflictLib.resolveConflict(deps(rc), course, detail, msg);
+      if (!allowDrop) {
+        log('[冲突] ' + desc + ' 自动退选重试后仍然冲突，停止自动退选，请手动处理', 'warn');
+        markCooldown(course, 60000);
+        state.claim[kchKey] = false;
+        notify('选课冲突', desc + ' 自动退选后仍冲突');
+      } else {
+        await conflictLib.resolveConflict(deps(rc), course, detail, msg);
+      }
     } else {
       markCooldown(course, 30000);
       state.claim[kchKey] = false;
@@ -569,7 +623,7 @@ function deps(rc) {
     log: log,
     notify: notify,
     markCooldown: markCooldown,
-    handleSubmitResult: function (c, d, r) { return handleSubmitResult(rc, c, d, r); },
+    handleSubmitResult: function (c, d, r) { return handleSubmitResult(rc, c, d, r, { allowDrop: false }); },
     sleep: params.sleep
   };
 }

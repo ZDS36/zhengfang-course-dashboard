@@ -17,11 +17,15 @@ function qsParse(str) {
     var eq = pairs[i].indexOf('=');
     var k = eq < 0 ? pairs[i] : pairs[i].slice(0, eq);
     var v = eq < 0 ? '' : pairs[i].slice(eq + 1);
-    try { k = decodeURIComponent(k); v = decodeURIComponent(v); } catch (e) {}
-    var m = k.match(/^([^\[]+)\[(\d+)\]$/);
+    k = k.replace(/\+/g, ' ');
+    v = v.replace(/\+/g, ' ');
+    try { k = decodeURIComponent(k); } catch (e) {}
+    try { v = decodeURIComponent(v); } catch (e) {}
+    var m = k.match(/^([^\[]+)\[(\d*)\]$/);
     if (m) {
       var arr = obj[m[1]] || (obj[m[1]] = []);
-      arr[Number(m[2])] = v;
+      if (m[2] === '') arr.push(v);
+      else arr[Number(m[2])] = v;
     } else {
       obj[k] = v;
     }
@@ -67,8 +71,10 @@ function pickXkkzFromObj(obj) {
   return null;
 }
 
+var QUERY_PAGE_SIZE = 50;
+
 // PartDisplay 查询参数：query 模板为准，缺的用 ctx 兜底，覆盖类别/分页
-function buildQueryParams(templates, kklxdm) {
+function buildQueryParams(templates, kklxdm, page) {
   var store = templates || {};
   var base = store.query ? deepCopy(store.query) : (store.ctx ? deepCopy(store.ctx) : {});
   var ctx = store.ctx;
@@ -83,8 +89,8 @@ function buildQueryParams(templates, kklxdm) {
   if (kklxdm) base.kklxdm = kklxdm;
   if (base.rwlx == null) base.rwlx = '2';
   if (base.xkly == null) base.xkly = '0';
-  base.kspage = '1';
-  base.jspage = '50';
+  base.kspage = String(Number(page) > 0 ? Math.floor(Number(page)) : 1);
+  base.jspage = String(QUERY_PAGE_SIZE);
   if (base.jxbzb == null) base.jxbzb = '';
   return base;
 }
@@ -159,6 +165,7 @@ module.exports = {
   sleep: sleep,
   qsParse: qsParse,
   flatten: flatten,
+  QUERY_PAGE_SIZE: QUERY_PAGE_SIZE,
   val: val,
   fmtXf: fmtXf,
   pickXkkzFromObj: pickXkkzFromObj,

@@ -7,6 +7,8 @@ config.json
 
 # Runtime output and secrets
 *.log
+profiles.json.bak*
+profiles.json.tmp-*
 .env
 .env.*
 !.env.example

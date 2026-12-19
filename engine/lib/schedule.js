@@ -7,7 +7,7 @@ function parseWeeks(spec) {
   var weeks = new Set();
   var tokens = String(spec || '').split(',');
   tokens.forEach(function (t) {
-    t = t.trim().replace('周', '');
+    t = t.trim().replace(/^第/, '').replace(/周/g, '');
     if (!t) return;
     var m = t.match(/^(\d+)(?:-(\d+))?$/);
     if (m) {
@@ -19,11 +19,16 @@ function parseWeeks(spec) {
     var dual = t.match(/^(\d+)-(\d+)\(双\)$/);
     var every = t.match(/^(\d+)-(\d+)\((\d+)-(\d+)\)$/);
     if (single) {
-      for (var i1 = parseInt(single[1], 10); i1 <= parseInt(single[2], 10); i1 += 2) weeks.add(i1);
+      var s1 = parseInt(single[1], 10), s2 = parseInt(single[2], 10);
+      var start1 = s1 % 2 === 1 ? s1 : s1 + 1;
+      for (var i1 = start1; i1 <= s2; i1 += 2) weeks.add(i1);
     } else if (dual) {
-      for (var i2 = parseInt(dual[1], 10); i2 <= parseInt(dual[2], 10); i2 += 2) weeks.add(i2);
+      var s3 = parseInt(dual[1], 10), s4 = parseInt(dual[2], 10);
+      var start2 = s3 % 2 === 0 ? s3 : s3 + 1;
+      for (var i2 = start2; i2 <= s4; i2 += 2) weeks.add(i2);
     } else if (every) {
-      for (var i3 = parseInt(every[3], 10); i3 <= parseInt(every[4], 10); i3++) weeks.add(i3);
+      var e1 = parseInt(every[3], 10), e2 = parseInt(every[4], 10);
+      for (var i3 = e1; i3 <= e2; i3++) weeks.add(i3);
     }
   });
   return weeks;
