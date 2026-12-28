@@ -111,11 +111,19 @@ function expectedOrigin() {
 
 var hasExplicitHash = Boolean(cfg.accountIdentity && Object.prototype.hasOwnProperty.call(cfg.accountIdentity, 'usernameHash'));
 var accountHash = hasExplicitHash
-  ? String(cfg.accountIdentity.usernameHash || '')
+  ? String(cfg.accountIdentity.usernameHash || '').trim()
   : (cfg.login && cfg.login.username ? ledgerLib.shortHash(expectedOrigin() + '|' + String(cfg.login.username).trim().toLowerCase()) : '');
-// 旧独立配置曾直接使用含路径的 base 记账。别名只参与台账核对，不授权 Cookie。
-var legacyAccountHash = !hasExplicitHash && accountHash && cfg.base && cfg.base !== expectedOrigin()
-  ? ledgerLib.shortHash(cfg.base + '|' + String(cfg.login.username).trim().toLowerCase()) : undefined;
+// 旧独立配置曾直接使用含路径的 base 记账。别名只参与同一具名账号的台账核对，不授权 Cookie。
+var rawExplicitLegacy = hasExplicitHash && cfg.accountIdentity && typeof cfg.accountIdentity.legacyAccountHash === 'string'
+  ? cfg.accountIdentity.legacyAccountHash.trim()
+  : '';
+var computedLegacy = !hasExplicitHash && accountHash
+  ? ledgerLib.computeLegacyAccountHash(cfg.base, cfg.login && cfg.login.username, expectedOrigin())
+  : '';
+var legacyCandidate = hasExplicitHash ? rawExplicitLegacy : computedLegacy;
+var legacyAccountHash = accountHash && legacyCandidate && legacyCandidate !== accountHash
+  ? legacyCandidate
+  : undefined;
 var ledger = ledgerLib.createLedger({
   fs: fs,
   filePath: path.resolve(dir, cfg.ledgerFile || ledgerLib.DEFAULT_LEDGER_FILE),

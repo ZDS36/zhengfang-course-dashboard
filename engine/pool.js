@@ -32,6 +32,7 @@ function createPool(size = GROUP_SIZE, launch = fork) {
     }
     group.finish = finish;
     worker.on('message', message => {
+      if (!message || typeof message !== 'object') return;
       const job = jobs.get(message.token);
       if (!job) return;
       if (message.type === 'log') job.stdout.emit('data', message.line);
@@ -79,23 +80,19 @@ function createPool(size = GROUP_SIZE, launch = fork) {
         }
         const force = Boolean(retry && options.force);
         try {
-          if (force && jobs.size === 1 && typeof worker.kill === 'function') {
+          if (force) {
             // kill 发出后 IPC 可能仍处于连接状态，禁止给即将退出的进程分配新账号。
             group.draining = true;
-            groups.delete(group);
-            if (worker.kill() === false) onSend(new Error('停止未确认，工作进程未退出'));
-          } else if (!worker.connected) {
+            forceStopped.add(token);
+            if (jobs.size === forceStopped.size && typeof worker.kill === 'function') {
+              groups.delete(group);
+              if (worker.kill() === false) onSend(new Error('停止未确认，工作进程未退出'));
+              return wait.promise;
+            }
+          }
+          if (!worker.connected) {
             onSend(new Error('停止未确认，工作进程通信已断开'));
           } else {
-            if (force) {
-              group.draining = true;
-              forceStopped.add(token);
-              if (jobs.size === forceStopped.size && typeof worker.kill === 'function') {
-                groups.delete(group);
-                if (worker.kill() === false) onSend(new Error('停止未确认，工作进程未退出'));
-                return wait.promise;
-              }
-            }
             worker.send(force ? { type: 'stop', token, force: true } : { type: 'stop', token }, onSend);
           }
         } catch (error) {

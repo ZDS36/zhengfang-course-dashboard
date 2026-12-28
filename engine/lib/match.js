@@ -134,7 +134,7 @@ function matchesAny(targets, id, number, name, code) {
     // 完整教学班 ID / 明确班号 / 完整班名精确匹配
     if (id && id === t.expected) return true;
     if (number && number === t.expected) return true;
-    if (t.code && t.number && code === t.code && number && number !== t.number) continue;
+    if (t.code && t.number && number && number !== t.number && number !== t.compact && number !== t.expected) continue;
     if (name && (name === t.expected || (t.compact && nameCompact === t.compact))) return true;
     // 仅在目标形如 "课程号-班号" 时，按课程号 + 明确班号/班名精确匹配；禁止用内部 jxb_id 后缀猜测。
     if (!t.code || !t.number || code !== t.code) continue;
@@ -237,18 +237,48 @@ function compileRoleMatcher(groups, njdm) {
   if (!hasFirst && !hasSecond) return function () { return null; };
   var expectedMask = new Map();
   var compactMap = new Map();
+  var plainExpectedMask = new Map();
+  var plainCompactMask = new Map();
+  var expectedTargets = new Map();
+  var compactTargets = new Map();
   var byCodeMask = new Map();
+  function addNameTarget(map, key, t, bit) {
+    var arr = map.get(key);
+    if (!arr) { arr = []; map.set(key, arr); }
+    arr.push({ bit: bit, number: t.number, compact: t.compact, expected: t.expected });
+  }
   function addGroup(items, bit) {
     for (var i = 0; i < items.length; i++) {
       var t = compileTarget(items[i].value);
-      if (t.expected) expectedMask.set(t.expected, (expectedMask.get(t.expected) || 0) | bit);
-      if (t.compact) compactMap.set(t.compact, (compactMap.get(t.compact) || 0) | bit);
-      if (t.code && t.number) {
+      var isCodeNum = Boolean(t.code && t.number);
+      if (t.expected) {
+        expectedMask.set(t.expected, (expectedMask.get(t.expected) || 0) | bit);
+        if (isCodeNum) addNameTarget(expectedTargets, t.expected, t, bit);
+        else plainExpectedMask.set(t.expected, (plainExpectedMask.get(t.expected) || 0) | bit);
+      }
+      if (t.compact) {
+        compactMap.set(t.compact, (compactMap.get(t.compact) || 0) | bit);
+        if (isCodeNum) addNameTarget(compactTargets, t.compact, t, bit);
+        else plainCompactMask.set(t.compact, (plainCompactMask.get(t.compact) || 0) | bit);
+      }
+      if (isCodeNum) {
         var numbers = byCodeMask.get(t.code);
         if (!numbers) { numbers = new Map(); byCodeMask.set(t.code, numbers); }
         numbers.set(t.number, (numbers.get(t.number) || 0) | bit);
       }
     }
+  }
+  function allowedMaskForName(rawMaskMap, plainMaskMap, targetsMap, key, number) {
+    var raw = rawMaskMap.get(key) || 0;
+    if (!raw || !number) return raw;
+    var arr = targetsMap.get(key);
+    if (!arr) return raw;
+    var out = plainMaskMap.get(key) || 0;
+    for (var ti = 0; ti < arr.length; ti++) {
+      var t = arr[ti];
+      if (number === t.number || number === t.compact || number === t.expected) out |= t.bit;
+    }
+    return out;
   }
   addGroup(firstItems, 1);
   addGroup(secondItems, 2);
@@ -282,34 +312,23 @@ function compileRoleMatcher(groups, njdm) {
       codeForCheck = normalize(course.kch || course.kch_id);
       name = normalize(course.jxbmc);
       if (name) {
-        var blockedMask = 0;
-        if (number && codeForCheck) {
-          var numMap = byCodeMask.get(codeForCheck);
-          if (numMap && typeof numMap.forEach === 'function') {
-            numMap.forEach(function (bitMask, targetNum) {
-              if (number !== targetNum && number !== (codeForCheck + '-' + targetNum)) {
-                blockedMask |= bitMask;
-              }
-            });
-          }
-        }
-        var addMask = (expectedMask.get(name) || 0) & ~blockedMask;
-        mask |= addMask;
+        mask |= allowedMaskForName(expectedMask, plainExpectedMask, expectedTargets, name, number);
         if (mask !== fullMask) {
           nameStart = termPrefixEnd(name);
-          var compactAdd = 0;
           if (compactList) {
             var compactLen = name.length - nameStart;
             for (var ci = 0; ci < compactList.length; ci++) {
               var c = compactList[ci];
               if (compactLen === c.length && (!nameStart ? name === c : (name.charCodeAt(nameStart) === c.charCodeAt(0) && name.endsWith(c)))) {
-                compactAdd |= compactMasks[ci];
+                mask |= number
+                  ? allowedMaskForName(compactMap, plainCompactMask, compactTargets, c, number)
+                  : compactMasks[ci];
               }
             }
           } else {
-            compactAdd |= compactMap.get(nameStart ? name.slice(nameStart) : name) || 0;
+            var compactKey = nameStart ? name.slice(nameStart) : name;
+            mask |= allowedMaskForName(compactMap, plainCompactMask, compactTargets, compactKey, number);
           }
-          mask |= (compactAdd & ~blockedMask);
         }
       }
     }

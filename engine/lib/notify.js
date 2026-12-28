@@ -60,7 +60,7 @@ function redactSensitive(text) {
   if (!text) return '';
   return String(text)
     .replace(/("(?:Authorization)"\s*:\s*"(?:Bearer|Basic|Token)\s+)[^"]+/gi, '$1[已脱敏]')
-    .replace(/(Authorization\s*:\s*(?:Bearer|Basic|Token)\s+)[^\s;,"']+/gi, '$1[已脱敏]')
+    .replace(/(Authorization\s*:\s*(?:Bearer|Basic|Token)\s+)"?[^\s;,"']+"?/gi, '$1[已脱敏]')
     .replace(/(\bCookie\s*:\s*)[^\r\n]+/gi, '$1[已脱敏]')
     .replace(/("[a-z0-9_-]*(?:password|passwd|pwd|pass|secret|token|key|webhook)"\s*:\s*")[^"]*/gi, '$1[已脱敏]')
     .replace(/(\b[a-z0-9_-]*(?:password|passwd|pwd|pass|secret|token|key|webhook)\s*[:=]\s*)[^\s&;,"']+/gi, '$1[已脱敏]')

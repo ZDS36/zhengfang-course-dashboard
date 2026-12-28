@@ -25,6 +25,22 @@ function shortHash(text) {
   return ((h1 >>> 0).toString(16).padStart(8, '0') + (h2 >>> 0).toString(16).padStart(8, '0'));
 }
 
+function computeLegacyAccountHash(base, username, originOverride) {
+  const cleanBase = String(base || '').trim().replace(/\/+$/, '');
+  const user = String(username || '').trim().toLowerCase();
+  if (!cleanBase || !user) return '';
+  let parsedOrigin = '';
+  try { parsedOrigin = new URL(cleanBase).origin; } catch { parsedOrigin = ''; }
+  if (!parsedOrigin) return '';
+  if (originOverride !== undefined && originOverride !== null && String(originOverride).trim() !== '') {
+    let expected = '';
+    try { expected = new URL(String(originOverride).trim()).origin; } catch { expected = ''; }
+    if (!expected || expected !== parsedOrigin) return '';
+  }
+  if (cleanBase === parsedOrigin) return '';
+  return shortHash(cleanBase + '|' + user);
+}
+
 function sanitizeReason(reason) {
   if (!reason) return '';
   const s = String(reason);
@@ -209,6 +225,8 @@ function createLedger(options) {
   let nextCompactBytes = MAX_LEDGER_BYTES;
   let detectedCorrupted = false;
   const unknownIndex = new Map();
+  const latestTsByTarget = new Map();
+  const dirtyTargets = new Set();
   const compactThreshold = Math.floor(MAX_LEDGER_BYTES * 0.9);
   function lineByteLength(line) {
     return typeof Buffer !== 'undefined' && typeof Buffer.byteLength === 'function'
@@ -216,31 +234,91 @@ function createLedger(options) {
       : line.length * 3;
   }
 
+  function resyncTargetFromSource(k, incomingRec) {
+    let src;
+    if (canPersist) {
+      try {
+        src = readAll();
+      } catch {
+        // 读盘瞬态失败时 fail-closed：绝不回退到不完整的 memory 清空已知未决记录。
+        dirtyTargets.add(k);
+        if (incomingRec && incomingRec.status === 'unknown') {
+          const cur = unknownIndex.get(k);
+          const recTs = String(incomingRec.ts || '');
+          if (!cur || recTs >= String(cur.ts || '')) unknownIndex.set(k, incomingRec);
+        }
+        if (incomingRec) {
+          const recTs = String(incomingRec.ts || '');
+          const prevTs = latestTsByTarget.has(k) ? latestTsByTarget.get(k) : '';
+          if (!prevTs || recTs >= prevTs) latestTsByTarget.set(k, recTs);
+        }
+        return false;
+      }
+    } else {
+      src = memory;
+    }
+    const byTarget = latestByTarget(src);
+    const latest = byTarget.get(k);
+    dirtyTargets.delete(k);
+    if (latest) {
+      latestTsByTarget.set(k, String(latest.ts || ''));
+      if (latest.status === 'unknown') unknownIndex.set(k, latest);
+      else unknownIndex.delete(k);
+    } else {
+      latestTsByTarget.delete(k);
+      unknownIndex.delete(k);
+    }
+    return true;
+  }
+
+  function flushDirtyTargets() {
+    if (!dirtyTargets.size || !canPersist) return;
+    let all;
+    try {
+      all = readAll();
+    } catch {
+      return;
+    }
+    const byTarget = latestByTarget(all);
+    for (const k of Array.from(dirtyTargets)) {
+      dirtyTargets.delete(k);
+      const latest = byTarget.get(k);
+      if (latest) {
+        latestTsByTarget.set(k, String(latest.ts || ''));
+        if (latest.status === 'unknown') unknownIndex.set(k, latest);
+        else unknownIndex.delete(k);
+      } else {
+        latestTsByTarget.delete(k);
+        unknownIndex.delete(k);
+      }
+    }
+    hasAnyUnknown = unknownIndex.size > 0;
+  }
+
   function syncUnknownIndex(rec) {
     const k = [rec.accountHash || '', rec.termKey || '', rec.op, rec.jxbKey].join('|');
+    const recTs = String(rec.ts || '');
+    const prevTs = latestTsByTarget.has(k) ? latestTsByTarget.get(k) : null;
+    if (prevTs !== null && recTs < prevTs) {
+      resyncTargetFromSource(k, rec);
+      hasAnyUnknown = unknownIndex.size > 0;
+      return;
+    }
     if (rec.status === 'unknown') {
       const cur = unknownIndex.get(k);
-      if (!cur || String(rec.ts || '') >= String(cur.ts || '')) {
+      if (!cur || recTs >= String(cur.ts || '')) {
         unknownIndex.set(k, rec);
       }
+      latestTsByTarget.set(k, recTs);
     } else {
       const cur = unknownIndex.get(k);
       if (cur && cur.id === rec.id) {
+        resyncTargetFromSource(k, rec);
+      } else if (cur && recTs >= String(cur.ts || '')) {
         unknownIndex.delete(k);
-        // 回查当前目标下是否仍有其他未决尝试（防止乱序/时钟回拨漏判）。
-        if (canPersist) {
-          try {
-            const byTarget = latestByTarget(readAll());
-            const latest = byTarget.get(k);
-            if (latest && latest.status === 'unknown') unknownIndex.set(k, latest);
-          } catch {}
-        } else {
-          const byTarget = latestByTarget(memory);
-          const latest = byTarget.get(k);
-          if (latest && latest.status === 'unknown') unknownIndex.set(k, latest);
-        }
-      } else if (cur && String(rec.ts || '') >= String(cur.ts || '')) {
-        unknownIndex.delete(k);
+        latestTsByTarget.set(k, recTs);
+      } else if (prevTs === null || recTs >= prevTs) {
+        latestTsByTarget.set(k, recTs);
       }
     }
     hasAnyUnknown = unknownIndex.size > 0;
@@ -250,8 +328,10 @@ function createLedger(options) {
     if (diskInitialized || !canPersist) return;
     const all = readAll();
     diskInitialized = true;
+    dirtyTargets.clear();
     const byTarget = latestByTarget(all);
     for (const [k, rec] of byTarget.entries()) {
+      latestTsByTarget.set(k, String(rec.ts || ''));
       if (rec.status === 'unknown') unknownIndex.set(k, rec);
     }
     hasAnyUnknown = unknownIndex.size > 0;
@@ -429,9 +509,12 @@ function createLedger(options) {
             nextCompactBytes = Math.max(MAX_LEDGER_BYTES, approxFileSize + 64 * 1024);
             memory.length = 0;
             unknownIndex.clear();
+            latestTsByTarget.clear();
+            dirtyTargets.clear();
             for (const item of compacted) memory.push(item);
             const latestByT = latestByTarget(compacted);
             for (const [k, latestRec] of latestByT.entries()) {
+              latestTsByTarget.set(k, String(latestRec.ts || ''));
               if (latestRec.status === 'unknown') unknownIndex.set(k, latestRec);
             }
             hasAnyUnknown = unknownIndex.size > 0;
@@ -484,6 +567,7 @@ function createLedger(options) {
 
   function isTargetUnknown(jxbKey, filter, op) {
     ensureDiskLoaded();
+    if (dirtyTargets.size) flushDirtyTargets();
     if (!hasAnyUnknown) return null;
     for (const rec of unknownIndex.values()) {
       if (rec.jxbKey !== jxbKey) continue;
@@ -497,6 +581,7 @@ function createLedger(options) {
 
   function getUnknownSelects(filter) {
     ensureDiskLoaded();
+    if (dirtyTargets.size) flushDirtyTargets();
     if (!hasAnyUnknown) return [];
     const list = [];
     for (const rec of unknownIndex.values()) {
@@ -558,6 +643,7 @@ module.exports = {
   DEFAULT_LEDGER_FILE,
   MAX_LEDGER_BYTES,
   shortHash,
+  computeLegacyAccountHash,
   parseLedgerLines,
   parseLedgerLinesDetailed,
   buildReconciliation,

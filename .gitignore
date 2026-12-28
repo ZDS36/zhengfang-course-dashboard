@@ -11,7 +11,10 @@ quota-history.json
 # Runtime output, backups, and secrets
 *.log
 *.bak*
+*.plain-bak
 *.tmp-*
+notifications.json.bak
+notifications.json.tmp-*
 profiles.json.bak*
 profiles.json.tmp-*
 .env

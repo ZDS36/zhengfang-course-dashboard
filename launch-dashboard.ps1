@@ -126,6 +126,10 @@ if ($portBusy) {
   }
 }
 
+if (-not (Get-Command node.exe -ErrorAction SilentlyContinue)) {
+  Show-LauncherAlert "未检测到 Node.js（node.exe）。请先安装 Node.js 20 或更高 LTS 版本并勾选 Add to PATH，然后重新打开。"
+  exit 1
+}
 $env:DASHBOARD_LAUNCHER_GUI = '1'
 Start-Process -FilePath 'node.exe' -ArgumentList 'server.js' -WorkingDirectory $taskRoot -WindowStyle Hidden
 

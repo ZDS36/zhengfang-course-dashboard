@@ -8,8 +8,8 @@ const { spawn, execFile } = require('child_process');
 
 const ROOT = __dirname;
 const APP_VERSION = (() => {
-  try { return String(JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).version || '1.5.0'); }
-  catch { return '1.5.0'; }
+  try { return String(JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).version || '1.5.1'); }
+  catch { return '1.5.1'; }
 })();
 const PROFILES = process.env.DASHBOARD_PROFILES ? path.resolve(process.env.DASHBOARD_PROFILES) : path.join(ROOT, 'profiles');
 const ENGINE = path.join(ROOT, 'engine');
@@ -82,11 +82,18 @@ function getCachedRuntimeConfigHash(profile, memo) {
   return hash;
 }
 function legacyAccountHashFor(profile) {
-  const rawBase = String(profile && profile.base || '').trim();
-  const origin = siteOrigin(profile);
-  const user = normUser(profile && profile.loginUsername);
-  if (!rawBase || !user || rawBase === origin) return '';
-  return ledgerLib.shortHash(rawBase + '|' + user);
+  return ledgerLib.computeLegacyAccountHash(
+    profile && profile.base,
+    profile && profile.loginUsername,
+    siteOrigin(profile)
+  );
+}
+function ledgerFilterFor(profile) {
+  const accHash = accountHash(profile);
+  const legHash = accHash ? legacyAccountHashFor(profile) : '';
+  return legHash && legHash !== accHash
+    ? { accountHash: accHash, legacyAccountHash: legHash }
+    : { accountHash: accHash };
 }
 const cachedInstanceInfo = {
   app: 'zhengfang-course-dashboard',
@@ -121,9 +128,7 @@ function countPendingAcrossProfiles() {
       const lf = path.join(runtimeDir(p), ledgerLib.DEFAULT_LEDGER_FILE);
       if (!fs.existsSync(lf)) continue;
       const l = ledgerLib.createLedger({ fs, filePath: lf });
-      const accHash = accountHash(p);
-      const legHash = legacyAccountHashFor(p);
-      const info = l.inspect(accHash ? { accountHash: accHash, ...(legHash ? { legacyAccountHash: legHash } : {}) } : {});
+      const info = l.inspect(ledgerFilterFor(p));
       if (info && info.pending && ((info.pending.pendingSelects && info.pending.pendingSelects.length) || (info.pending.pendingDrops && info.pending.pendingDrops.length))) {
         count++;
       }
@@ -273,10 +278,29 @@ function writeJson(file, value) {
   }
 }
 function replaceFileSync(temp, target) {
-  try { fs.renameSync(temp, target); }
-  catch {
-    fs.copyFileSync(temp, target);
-    try { fs.unlinkSync(temp); } catch {}
+  let renamed = false;
+  let lastErr = null;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      fs.renameSync(temp, target);
+      renamed = true;
+      lastErr = null;
+      break;
+    } catch (err) {
+      lastErr = err;
+      const code = err && err.code;
+      if (code !== 'EPERM' && code !== 'EBUSY' && code !== 'EACCES') break;
+      if (attempt < 2 && typeof Atomics !== 'undefined' && typeof SharedArrayBuffer !== 'undefined') {
+        try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15 * (attempt + 1)); } catch {}
+      }
+    }
+  }
+  if (!renamed) {
+    try {
+      fs.copyFileSync(temp, target);
+    } finally {
+      try { fs.unlinkSync(temp); } catch {}
+    }
   }
   invalidateJsonCache(target);
 }
@@ -635,9 +659,9 @@ function inspectProfileLedgerSafety(profile, opts) {
   if (!profile) return { ok: true, status: 'missing', pendingDrops: 0, corruptedCount: 0, error: '' };
   try {
     const lf = path.join(runtimeDir(profile), ledgerLib.DEFAULT_LEDGER_FILE);
-    const accHash = accountHash(profile);
-    const legHash = legacyAccountHashFor(profile);
-    const filter = accHash ? { accountHash: accHash, ...(legHash ? { legacyAccountHash: legHash } : {}) } : {};
+    const filter = ledgerFilterFor(profile);
+    const accHash = filter.accountHash;
+    const legHash = filter.legacyAccountHash || '';
     const cacheKey = normalizeCachePath(lf) + '|' + accHash + '|' + legHash;
     const nowMs = Date.now();
     const useTtl = Boolean(opts && opts.useTtl);
@@ -2038,8 +2062,9 @@ const server = http.createServer(async (req, res) => {
         try { if (fs.existsSync(nFile + '.bak')) fs.unlinkSync(nFile + '.bak'); } catch (e) { cleanupWarnings.push('notifications.json.bak'); }
         let allProfs = [];
         try { allProfs = listProfiles(); } catch { cleanupWarnings.push('profiles.json'); }
+        let skippedActiveCount = 0;
         for (const p of allProfs) {
-          if (running.has(p.id) || scheduled.has(p.id)) continue;
+          if (running.has(p.id) || scheduled.has(p.id)) { skippedActiveCount++; continue; }
           let d;
           try { d = runtimeDir(p); } catch { cleanupWarnings.push(String(p && p.id || 'profile')); continue; }
           for (const fn of ['config.json', 'config.json.bak']) {
@@ -2057,6 +2082,9 @@ const server = http.createServer(async (req, res) => {
               cleanupWarnings.push((p.name || p.id) + '/' + fn);
             }
           }
+        }
+        if (skippedActiveCount > 0) {
+          cleanupWarnings.push(`已跳过 ${skippedActiveCount} 个运行中或排队中档案的旧配置清理，请停止任务后核查`);
         }
       }
       const hasWebhook = Boolean(next.webhook);
@@ -2304,9 +2332,9 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'GET' && parts.length === 4 && parts[3] === 'ledger') {
       const lf = path.join(runtimeDir(profile), ledgerLib.DEFAULT_LEDGER_FILE);
       const l = ledgerLib.createLedger({ fs, filePath: lf });
-      const accHash = accountHash(profile);
-      const legHash = legacyAccountHashFor(profile);
-      const lFilter = accHash ? { accountHash: accHash, ...(legHash ? { legacyAccountHash: legHash } : {}) } : {};
+      const lFilter = ledgerFilterFor(profile);
+      const accHash = lFilter.accountHash;
+      const legHash = lFilter.legacyAccountHash || '';
       const info = l.inspect(lFilter);
       const visible = (info.records || []).filter(rec => accHash ? (!rec.accountHash || rec.accountHash === accHash || (legHash && rec.accountHash === legHash)) : !rec.accountHash);
       const latestMap = ledgerLib.latestByAttempt(visible);
@@ -2368,12 +2396,7 @@ const server = http.createServer(async (req, res) => {
         }
         const lf = path.join(runtimeDir(current), ledgerLib.DEFAULT_LEDGER_FILE);
         const l = ledgerLib.createLedger({ fs, filePath: lf });
-        const accHash = accountHash(current);
-        const legHash = legacyAccountHashFor(current);
-        const resolvedRec = l.resolveManually(String(options.id || ''), String(options.status || ''), String(options.note || ''), {
-          accountHash: accHash,
-          ...(legHash ? { legacyAccountHash: legHash } : {})
-        });
+        const resolvedRec = l.resolveManually(String(options.id || ''), String(options.status || ''), String(options.note || ''), ledgerFilterFor(current));
         invalidateLedgerSafetyCache(normalizeCachePath(lf));
         return resolvedRec;
       });
@@ -2454,24 +2477,24 @@ const server = http.createServer(async (req, res) => {
       await closeInspection(id, { markRouteStopped: true });
       const rState = runnerStates.get(id);
       let hasPending = Boolean(rState && (Number(rState.pendingCount || 0) > 0 || rState.selection === '提交待确认'));
-      if (!hasPending) {
-        try {
-          const lf = path.join(runtimeDir(profile), ledgerLib.DEFAULT_LEDGER_FILE);
-          if (fs.existsSync(lf)) {
-            const l = ledgerLib.createLedger({ fs, filePath: lf });
-            const accHash = accountHash(profile);
-            const legHash = legacyAccountHashFor(profile);
-            const info = l.inspect(accHash ? { accountHash: accHash, ...(legHash ? { legacyAccountHash: legHash } : {}) } : {});
-            if (info && info.pending && ((info.pending.pendingSelects && info.pending.pendingSelects.length) || (info.pending.pendingDrops && info.pending.pendingDrops.length))) {
-              hasPending = true;
-            }
+      let ledgerCorrupted = false;
+      try {
+        const lf = path.join(runtimeDir(profile), ledgerLib.DEFAULT_LEDGER_FILE);
+        if (fs.existsSync(lf)) {
+          const l = ledgerLib.createLedger({ fs, filePath: lf });
+          const info = l.inspect(ledgerFilterFor(profile));
+          if (info && (info.status === 'corrupted' || info.status === 'io_error')) ledgerCorrupted = true;
+          if (!hasPending && info && info.pending && ((info.pending.pendingSelects && info.pending.pendingSelects.length) || (info.pending.pendingDrops && info.pending.pendingDrops.length))) {
+            hasPending = true;
           }
-        } catch {}
+        }
+      } catch {
+        ledgerCorrupted = true;
       }
       if (stopRes && stopRes.stopped === false) {
-        return send(res, 409, { ok: false, stopped: false, hasPending, error: stopRes.error || '停止未确认，请重试。' });
+        return send(res, 409, { ok: false, stopped: false, hasPending, ledgerCorrupted, error: stopRes.error || '停止未确认，请重试。' });
       }
-      return send(res, 200, { ok: true, stopped: true, hasPending });
+      return send(res, 200, { ok: true, stopped: true, hasPending, ledgerCorrupted });
     }
     if (req.method === 'GET' && parts.length === 4 && parts[3] === 'logs') return send(res, 200, { logs: logs(id) });
     send(res, 404, { error: '未找到接口' });
@@ -2537,32 +2560,61 @@ if (typeof server.on === 'function') {
 // 启动前通过原子锁 + HTTP 身份核验，避免同数据目录并发争用及崩溃后 PID 复用死锁。
 function probeExistingInstanceHttp(port) {
   return new Promise(resolve => {
+    let settled = false;
+    const finish = result => {
+      if (settled) return;
+      settled = true;
+      resolve(result);
+    };
     const req = http.get({
       hostname: '127.0.0.1',
       port,
       path: '/api/runtime',
-      timeout: 300,
+      timeout: 1500,
       headers: { Host: '127.0.0.1:' + port }
     }, res => {
-      if (res.statusCode !== 200) { res.resume(); return resolve(null); }
+      if (res.statusCode !== 200) { res.resume(); return finish({ kind: 'dead', instance: null }); }
       let raw = '';
       res.setEncoding('utf8');
-      res.on('data', c => { raw += c; if (raw.length > 262144) { req.destroy(); resolve(null); } });
+      res.on('data', c => { raw += c; if (raw.length > 262144) { req.destroy(); finish({ kind: 'dead', instance: null }); } });
       res.on('end', () => {
         try {
           const j = JSON.parse(raw);
-          resolve(j && j.instance ? j.instance : null);
-        } catch { resolve(null); }
+          const inst = j && j.instance ? j.instance : null;
+          finish({ kind: inst ? 'alive' : 'dead', instance: inst });
+        } catch { finish({ kind: 'dead', instance: null }); }
       });
     });
-    req.on('timeout', () => { req.destroy(); resolve(null); });
-    req.on('error', () => resolve(null));
+    req.on('timeout', () => { req.destroy(); finish({ kind: 'timeout', instance: null }); });
+    req.on('error', () => finish({ kind: 'dead', instance: null }));
   });
+}
+async function checkLockRecordAlive(rec) {
+  if (!rec || rec.dataFingerprint !== DATA_FINGERPRINT || !rec.pid || rec.pid === process.pid || !isPidAlive(rec.pid)) {
+    return null;
+  }
+  const isStarting = rec.state === 'starting' || !rec.port || rec.port === 0;
+  const startedMs = rec.startedAt ? Date.parse(rec.startedAt) : 0;
+  if (isStarting && (!startedMs || (Date.now() - startedMs) < 15000)) {
+    return `当前数据目录正在由另一实例（PID ${rec.pid}）启动中，请勿重复并发启动。`;
+  }
+  if (Number.isInteger(rec.port) && rec.port >= 1 && rec.port <= 65535) {
+    const probe = await probeExistingInstanceHttp(rec.port);
+    if (probe && probe.kind === 'alive' && probe.instance && probe.instance.dataFingerprint === DATA_FINGERPRINT) {
+      return `当前数据目录已被另一实例占用（端口 ${rec.port}，PID ${rec.pid}），已拒绝重复启动以防争用数据。`;
+    }
+    if (probe && probe.kind === 'timeout' && isPidAlive(rec.pid)) {
+      return `检测到同目录实例（端口 ${rec.port}，PID ${rec.pid}）响应超时，已保守阻止重复启动，请先确认其状态。`;
+    }
+  }
+  return null;
 }
 function tryAcquireInstanceLock() {
   let fd;
+  let created = false;
   try {
     fd = fs.openSync(INSTANCE_LOCK_FILE, 'wx');
+    created = true;
     fs.writeFileSync(fd, JSON.stringify({
       pid: process.pid,
       port: 0,
@@ -2573,6 +2625,13 @@ function tryAcquireInstanceLock() {
     instanceLockHeld = true;
     return true;
   } catch (err) {
+    if (fd !== undefined) {
+      try { fs.closeSync(fd); } catch {}
+      fd = undefined;
+    }
+    if (created) {
+      try { fs.unlinkSync(INSTANCE_LOCK_FILE); } catch {}
+    }
     if (err && err.code === 'EEXIST') return false;
     return false;
   } finally {
@@ -2588,8 +2647,7 @@ function tryAcquireInstanceLock() {
     try { lockRec = JSON.parse(fs.readFileSync(INSTANCE_LOCK_FILE, 'utf8')); } catch {}
     let instRec = null;
     try { instRec = JSON.parse(fs.readFileSync(INSTANCE_FILE, 'utf8')); } catch {}
-    const prev = lockRec || instRec;
-    if (!prev) {
+    if (!lockRec && !instRec) {
       let recentLock = false;
       try {
         const st = fs.statSync(INSTANCE_LOCK_FILE);
@@ -2602,32 +2660,75 @@ function tryAcquireInstanceLock() {
         process.exit(1);
       }
     }
-    if (prev && prev.dataFingerprint === DATA_FINGERPRINT && prev.pid && prev.pid !== process.pid && isPidAlive(prev.pid)) {
-      const isStarting = prev.state === 'starting' || !prev.port || prev.port === 0;
-      const startedMs = prev.startedAt ? Date.parse(prev.startedAt) : 0;
-      if (isStarting && (!startedMs || (Date.now() - startedMs) < 15000)) {
-        const msg = `当前数据目录正在由另一实例（PID ${prev.pid}）启动中，请勿重复并发启动。`;
-        console.error(msg);
-        showLauncherErrorBox(msg);
-        process.exit(1);
-      }
-      const aliveInst = (Number.isInteger(prev.port) && prev.port >= 1 && prev.port <= 65535)
-        ? await probeExistingInstanceHttp(prev.port)
-        : null;
-      if (aliveInst && aliveInst.dataFingerprint === DATA_FINGERPRINT) {
-        const msg = `当前数据目录已被另一实例占用（端口 ${prev.port}，PID ${prev.pid}），已拒绝重复启动以防争用数据。`;
-        console.error(msg);
-        showLauncherErrorBox(msg);
+    for (const candidate of [lockRec, instRec]) {
+      const aliveMsg = await checkLockRecordAlive(candidate);
+      if (aliveMsg) {
+        console.error(aliveMsg);
+        showLauncherErrorBox(aliveMsg);
         process.exit(1);
       }
     }
-    // 崩溃残留或 PID 被无关进程复用：确认已无启动中/存活同指纹实例后安全接管锁
-    try { fs.unlinkSync(INSTANCE_LOCK_FILE); } catch {}
-    if (!tryAcquireInstanceLock()) {
+    // 崩溃残留或 PID 被无关进程复用：通过短生命周期原子接管锁二次复核后安全接管
+    const takeoverFile = INSTANCE_LOCK_FILE + '.takeover';
+    let takeoverFd;
+    const tryOpenTakeover = () => {
+      try { return fs.openSync(takeoverFile, 'wx'); } catch { return undefined; }
+    };
+    takeoverFd = tryOpenTakeover();
+    if (takeoverFd === undefined) {
+      try {
+        const tst = fs.statSync(takeoverFile);
+        if ((Date.now() - tst.mtimeMs) > 5000) {
+          // 原子改名隔离陈旧接管锁，避免两个竞争者同时 unlink 新创建的接管锁。
+          const staleTrash = takeoverFile + '.stale-' + process.pid + '-' + Date.now() + '-' + crypto.randomBytes(2).toString('hex');
+          try {
+            fs.renameSync(takeoverFile, staleTrash);
+            try { fs.unlinkSync(staleTrash); } catch {}
+          } catch {}
+          takeoverFd = tryOpenTakeover();
+        }
+      } catch {}
+    }
+    if (takeoverFd === undefined) {
       const msg = '当前数据目录正在由另一实例启动中，已拒绝重复启动以防争用数据。';
       console.error(msg);
       showLauncherErrorBox(msg);
       process.exit(1);
+    }
+    try {
+      let curLock = null;
+      try { curLock = JSON.parse(fs.readFileSync(INSTANCE_LOCK_FILE, 'utf8')); } catch {}
+      let curInst = null;
+      try { curInst = JSON.parse(fs.readFileSync(INSTANCE_FILE, 'utf8')); } catch {}
+      let aliveMsg = null;
+      if (!curLock && !curInst) {
+        try {
+          if ((Date.now() - fs.statSync(INSTANCE_LOCK_FILE).mtimeMs) < 5000) {
+            aliveMsg = '当前数据目录正在由另一实例启动中，已拒绝重复启动以防争用数据。';
+          }
+        } catch {}
+      }
+      if (!aliveMsg) {
+        for (const candidate of [curLock, curInst]) {
+          aliveMsg = await checkLockRecordAlive(candidate);
+          if (aliveMsg) break;
+        }
+      }
+      if (aliveMsg) {
+        console.error(aliveMsg);
+        showLauncherErrorBox(aliveMsg);
+        process.exit(1);
+      }
+      try { fs.unlinkSync(INSTANCE_LOCK_FILE); } catch {}
+      if (!tryAcquireInstanceLock()) {
+        const msg = '当前数据目录正在由另一实例启动中，已拒绝重复启动以防争用数据。';
+        console.error(msg);
+        showLauncherErrorBox(msg);
+        process.exit(1);
+      }
+    } finally {
+      try { fs.closeSync(takeoverFd); } catch {}
+      try { fs.unlinkSync(takeoverFile); } catch {}
     }
   }
   server.listen(PORT, '127.0.0.1', () => {
@@ -2644,7 +2745,9 @@ function tryAcquireInstanceLock() {
         startedAt: new Date().toISOString()
       };
       writeJson(INSTANCE_FILE, info);
-      fs.writeFileSync(INSTANCE_LOCK_FILE, JSON.stringify(info), 'utf8');
+      const lockTmp = tempStatePath(INSTANCE_LOCK_FILE, 'ready');
+      fs.writeFileSync(lockTmp, JSON.stringify(info), 'utf8');
+      replaceFileSync(lockTmp, INSTANCE_LOCK_FILE);
     } catch {}
     const localUrl = `http://127.0.0.1:${actualPort}`;
     console.log(`控制台已启动：${localUrl}`);
