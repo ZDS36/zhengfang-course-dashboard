@@ -5,11 +5,11 @@
 ![Version 1.5.1](assets/badges/version.svg)
 ![Windows](assets/badges/platform.svg)
 ![Node.js ≥ 20](assets/badges/node.svg)
-![Personal Use](assets/badges/license.svg)
+[![License: Personal Non-Commercial](assets/badges/license.svg)](LICENSE.md)
 
 在自己的电脑上管理选课档案，按教学班 ID 精确核对目标课程，提供独立多档案管理、干跑（仅模拟查询匹配，不会提交真实选课）与预选校验、定时开抢、冲突保护、实时运行监控和本地提交对账。
 
-[下载 v1.5.1 正式版](https://github.com/ZDS36/zhengfang-course-dashboard/releases/latest) · [快速安装](#快速安装与首次启动) · [v1.5.1 本次更新](#v151-本次更新) · [首次使用请先阅读](首次使用请先阅读.txt) · [使用说明](使用说明.md) · [许可协议](LICENSE) · [免责声明](DISCLAIMER.md) · [第三方声明](THIRD_PARTY_NOTICES.md)
+[下载 v1.5.1 正式版](https://github.com/ZDS36/zhengfang-course-dashboard/releases/latest) · [快速安装](#快速安装与首次启动) · [v1.5.1 本次更新](#v151-本次更新) · [首次使用请先阅读](首次使用请先阅读.txt) · [使用说明](使用说明.md) · [许可协议](LICENSE.md) · [免责声明](DISCLAIMER.md) · [第三方声明](THIRD_PARTY_NOTICES.md)
 
 > **核心风险提醒与正式下载入口**
 >
@@ -226,6 +226,6 @@
 
 ## 使用许可与免责声明
 
-- **许可协议**：本版本以可阅读源码的形式提供，自有内容按 [个人非商业专有许可](LICENSE) 授权，仅限自然人在学校和平台允许的范围内，使用本人账号进行个人非商业学习、研究和自用；禁止代操作（含免费代办）、账号托管、二次分发及任何商业牟利。
+- **许可协议**：本版本以可阅读源码的形式提供，自有内容按 [个人非商业专有许可](LICENSE.md) 授权，仅限自然人在学校和平台允许的范围内，使用本人账号进行个人非商业学习、研究和自用；禁止代操作（含免费代办）、账号托管、二次分发及任何商业牟利。
 - **既有权利与第三方组件**：本许可**不追溯撤销、替换或收窄**任何人此前依法取得的 MIT 授权、其他独立许可或法定权利。第三方依赖组件适用各自许可，详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。公开仓库上的浏览与 Fork 行为受 GitHub 平台服务条款约束，但任何对外再分发、整合发布或非个人自用仍须遵守许可协议及适用法律。
 - **免责声明**：本软件属于独立非官方工具，不代表任何学校、教务部门或正方系统供应商，按现状提供，不保证选课成功、零风险或兼容所有学校。安装与使用前请完整阅读 [风险告知与免责声明](DISCLAIMER.md)。

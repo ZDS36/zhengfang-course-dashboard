@@ -9,5 +9,5 @@
   "dependencies": {
     "playwright": "1.62.1"
   },
-  "license": "SEE LICENSE IN LICENSE"
+  "license": "SEE LICENSE IN LICENSE.md"
 }

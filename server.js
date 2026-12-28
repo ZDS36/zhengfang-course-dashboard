@@ -1522,7 +1522,7 @@ const DOC_ROUTES = Object.freeze({
   '/docs/readme': 'README.md',
   '/docs/manual': '使用说明.md',
   '/docs/first-read': '首次使用请先阅读.txt',
-  '/docs/license': 'LICENSE',
+  '/docs/license': 'LICENSE.md',
   '/docs/disclaimer': 'DISCLAIMER.md',
   '/docs/third-party': 'THIRD_PARTY_NOTICES.md'
 });
