@@ -4,9 +4,14 @@ profiles/
 state.json
 templates.json
 config.json
+schedule.json
+notifications.json
+quota-history.json
 
-# Runtime output and secrets
+# Runtime output, backups, and secrets
 *.log
+*.bak*
+*.tmp-*
 profiles.json.bak*
 profiles.json.tmp-*
 .env

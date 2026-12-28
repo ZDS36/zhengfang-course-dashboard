@@ -7,26 +7,237 @@ const crypto = require('crypto');
 const { spawn, execFile } = require('child_process');
 
 const ROOT = __dirname;
+const APP_VERSION = (() => {
+  try { return String(JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).version || '1.5.0'); }
+  catch { return '1.5.0'; }
+})();
 const PROFILES = process.env.DASHBOARD_PROFILES ? path.resolve(process.env.DASHBOARD_PROFILES) : path.join(ROOT, 'profiles');
 const ENGINE = path.join(ROOT, 'engine');
 const DATA = process.env.DASHBOARD_DATA ? path.resolve(process.env.DASHBOARD_DATA) : path.join(ROOT, 'profiles.json');
 const PORT = Number(process.env.DASHBOARD_PORT) || 3000;
+function normPathForId(p) {
+  const resolved = path.resolve(String(p || ''));
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+const INSTANCE_FINGERPRINT = crypto.createHash('sha256')
+  .update([normPathForId(ROOT), normPathForId(DATA), normPathForId(PROFILES)].join('\n'))
+  .digest('hex').slice(0, 24);
+const DATA_FINGERPRINT = crypto.createHash('sha256')
+  .update([normPathForId(DATA), normPathForId(PROFILES)].join('\n'))
+  .digest('hex').slice(0, 24);
+const INSTANCE_FILE = path.join(PROFILES, '.instance.json');
+const INSTANCE_LOCK_FILE = path.join(PROFILES, '.instance.lock');
+let instanceLockHeld = false;
+function releaseInstanceFiles() {
+  try {
+    if (fs.existsSync(INSTANCE_FILE)) {
+      const info = JSON.parse(fs.readFileSync(INSTANCE_FILE, 'utf8'));
+      if (info && info.pid === process.pid) fs.unlinkSync(INSTANCE_FILE);
+    }
+  } catch {}
+  try {
+    if (instanceLockHeld && fs.existsSync(INSTANCE_LOCK_FILE)) {
+      const lockInfo = JSON.parse(fs.readFileSync(INSTANCE_LOCK_FILE, 'utf8'));
+      if (!lockInfo || lockInfo.pid === process.pid) {
+        fs.unlinkSync(INSTANCE_LOCK_FILE);
+      }
+      instanceLockHeld = false;
+    }
+  } catch {}
+}
+const templateFpCache = new Map();
+const TEMPLATE_FP_TTL_MS = 2000;
+function getCachedTemplateKey(profile, memo) {
+  if (memo && 'templateFingerprint' in memo) return memo.templateFingerprint + '\n' + String(profile.sessionOrigin || '');
+  const id = profile.id;
+  const nowMs = Date.now();
+  const hit = templateFpCache.get(id);
+  if (hit && (nowMs - hit.at) < TEMPLATE_FP_TTL_MS && hit.base === profile.base && hit.user === profile.loginUsername) {
+    return hit.val;
+  }
+  const val = templateFingerprint(profile, memo) + '\n' + String(profile.sessionOrigin || '');
+  templateFpCache.set(id, { at: nowMs, base: profile.base, user: profile.loginUsername, val });
+  return val;
+}
+const runtimeHashCache = new Map();
+function getCachedRuntimeConfigHash(profile, memo) {
+  const id = profile.id;
+  const tplKey = getCachedTemplateKey(profile, memo);
+  const policy = profile.conflictPolicy;
+  const swapSig = (!policy || policy.mode !== 'swap' || !Array.isArray(policy.allowedSwaps))
+    ? 'lock'
+    : policy.allowedSwaps.map(s => (s && s.source || '') + '>' + (s && s.target || '')).join(',');
+  const sig = [
+    profile.base || '', profile.indexPath || '', profile.gnmkdm || '',
+    profile.loginUsername || '', profile.dryRun ? '1' : '0',
+    profile.jxb || '', profile.jxb2 || '', profile.dualMode || '',
+    profile.kw || '', profile.njdm_id || '', swapSig, tplKey
+  ].join('\0');
+  const hit = runtimeHashCache.get(id);
+  if (hit && hit.sig === sig) return hit.hash;
+  const hash = typeof executionPlan.computeProfileConfigHash === 'function'
+    ? executionPlan.computeProfileConfigHash(profile, tplKey)
+    : '';
+  runtimeHashCache.set(id, { sig, hash });
+  return hash;
+}
+function legacyAccountHashFor(profile) {
+  const rawBase = String(profile && profile.base || '').trim();
+  const origin = siteOrigin(profile);
+  const user = normUser(profile && profile.loginUsername);
+  if (!rawBase || !user || rawBase === origin) return '';
+  return ledgerLib.shortHash(rawBase + '|' + user);
+}
+const cachedInstanceInfo = {
+  app: 'zhengfang-course-dashboard',
+  version: APP_VERSION,
+  fingerprint: INSTANCE_FINGERPRINT,
+  dataFingerprint: DATA_FINGERPRINT,
+  port: PORT
+};
 const DEFAULT_SELECTION_ENTRY = { base: '', indexPath: '', gnmkdm: '' };
 const running = new Map();
 const scheduled = new Map();
 const inspectors = new Map();
 const openingInspectors = new Map();
+const inspectorEpochs = new Map();
+const runnerStates = new Map();
+const sessionChecks = new Map();
+const batchTimers = new Map();
+let batchPrecheckRunning = false, batchPrecheckProgress = null;
+let batchLoginCheckRunning = false, batchLoginCheckProgress = null;
+let offlineDrillRunning = false;
+const profilePrecheckRunning = new Set();
+
+const LOCAL_ORIGINS = [`http://127.0.0.1:${PORT}`, `http://localhost:${PORT}`];
+const LOCAL_HOSTS = LOCAL_ORIGINS.map(origin => new URL(origin).host);
+function countPendingAcrossProfiles() {
+  let count = 0;
+  try {
+    const profs = listProfiles();
+    for (const p of profs) {
+      const r = runnerStates.get(p.id);
+      if (r && (Number(r.pendingCount || 0) > 0 || r.selection === '提交待确认')) { count++; continue; }
+      const lf = path.join(runtimeDir(p), ledgerLib.DEFAULT_LEDGER_FILE);
+      if (!fs.existsSync(lf)) continue;
+      const l = ledgerLib.createLedger({ fs, filePath: lf });
+      const accHash = accountHash(p);
+      const legHash = legacyAccountHashFor(p);
+      const info = l.inspect(accHash ? { accountHash: accHash, ...(legHash ? { legacyAccountHash: legHash } : {}) } : {});
+      if (info && info.pending && ((info.pending.pendingSelects && info.pending.pendingSelects.length) || (info.pending.pendingDrops && info.pending.pendingDrops.length))) {
+        count++;
+      }
+    }
+  } catch {}
+  return count;
+}
+function getLocalOrigins() {
+  return LOCAL_ORIGINS;
+}
+function isSelfConsoleOrigin(origin) {
+  return LOCAL_ORIGINS.includes(origin);
+}
+
 const MAX_MANAGED_LOG_BYTES = 256 * 1024;
 const ROUTE_DISCOVERY_TIMEOUT_MS = Math.max(1000, Number(process.env.DASHBOARD_ROUTE_DISCOVERY_TIMEOUT_MS) || 120 * 1000);
-const playwright = require('playwright');
+let _playwright = null;
+function getPlaywright() {
+  return _playwright || (_playwright = require('playwright'));
+}
+const runnerPool = process.env.DASHBOARD_LEGACY_RUNNER === '1' ? null : require('./engine/pool').createPool();
+
+function localBrowserLaunchOptions() {
+  // 关闭 Edge 的 HTTPS 自动升级，避免打开 http 选课页时弹出“此网站不支持安全连接”。
+  return {
+    channel: process.env.DASHBOARD_BROWSER_CHANNEL || 'msedge',
+    headless: process.env.DASHBOARD_TEST_HEADLESS === '1',
+    args: ['--disable-features=HttpsUpgrades,HttpsFirstBalancedModeAutoEnable']
+  };
+}
+
 const requestParams = require(path.join(ENGINE, 'lib', 'params'));
+const protection = require('./engine/lib/protection');
+const verification = require('./engine/lib/verification');
+const sliderLib = require('./engine/lib/slider');
+const inspectorSlider = require('./lib/inspector-slider');
+const matchLib = require('./engine/lib/match');
+const ledgerLib = require('./engine/lib/ledger');
+const conflictLib = require('./engine/lib/conflict');
+const executionPlan = require('./lib/execution-plan');
+const schedulerLib = require('./lib/scheduler');
+const notifyLib = require('./engine/lib/notify');
+const quotaHistoryLib = require('./engine/lib/quota-history');
+const diagnosticsLib = require('./lib/diagnostics');
+const offlineDrillLib = require('./lib/offline-drill');
+const serverProfiles = require('./lib/server-profiles');
+const serverPrecheck = require('./lib/server-precheck');
+const serverInspector = require('./lib/server-inspector');
+const serverSchedule = require('./lib/server-schedule');
 
 for (const dir of [PROFILES, ENGINE]) fs.mkdirSync(dir, { recursive: true });
 
+/* ---------------------------- 存储、缓存与文件锁 ---------------------------- */
+const JSON_FILE_CACHE_MAX = 512;
+const jsonFileCache = new Map();
+function normalizeCachePath(fileOrDir) {
+  const resolved = path.resolve(String(fileOrDir));
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+function invalidateJsonCache(fileOrDir) {
+  if (!fileOrDir) return;
+  const target = normalizeCachePath(fileOrDir);
+  jsonFileCache.delete(target);
+  const prefix = target.endsWith(path.sep) ? target : target + path.sep;
+  for (const key of jsonFileCache.keys()) {
+    if (key.startsWith(prefix)) jsonFileCache.delete(key);
+  }
+}
+function readFileStatAndJson(file) {
+  const resolved = normalizeCachePath(file);
+  if (typeof fs.statSync !== 'function') {
+    try {
+      const data = JSON.parse(fs.readFileSync(file, 'utf8'));
+      return { exists: true, valid: true, data, mtimeMs: 0 };
+    } catch (err) {
+      if (err && err.code === 'ENOENT') return { exists: false, valid: false, data: null, mtimeMs: 0 };
+      return { exists: true, valid: false, data: null, mtimeMs: 0 };
+    }
+  }
+  let st;
+  try { st = fs.statSync(file, { throwIfNoEntry: false }); }
+  catch {
+    jsonFileCache.delete(resolved);
+    return { exists: false, valid: false, data: null, mtimeMs: 0 };
+  }
+  if (!st) {
+    jsonFileCache.delete(resolved);
+    return { exists: false, valid: false, data: null, mtimeMs: 0 };
+  }
+  const cacheKey = `${st.mtimeMs}:${st.ctimeMs}:${st.size}:${st.ino || 0}`;
+  const cached = jsonFileCache.get(resolved);
+  if (cached && cached.key === cacheKey) {
+    return cached.entry;
+  }
+  let entry;
+  try {
+    const data = JSON.parse(fs.readFileSync(file, 'utf8'));
+    entry = { exists: true, valid: true, data, mtimeMs: st.mtimeMs };
+  } catch {
+    entry = { exists: true, valid: false, data: null, mtimeMs: st.mtimeMs };
+  }
+  if (jsonFileCache.size >= JSON_FILE_CACHE_MAX) {
+    const firstKey = jsonFileCache.keys().next().value;
+    if (firstKey !== undefined) jsonFileCache.delete(firstKey);
+  }
+  jsonFileCache.set(resolved, { key: cacheKey, entry });
+  return entry;
+}
 function readJson(file, fallback) {
   try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return fallback; }
 }
+let profileMigrationError = null;
 function readProfilesStrict() {
+  if (profileMigrationError) throw profileMigrationError;
   let text;
   try { text = fs.readFileSync(DATA, 'utf8'); }
   catch (error) {
@@ -54,6 +265,7 @@ function writeJson(file, value) {
     fs.closeSync(fd); fd = undefined;
     if (fs.existsSync(file)) { try { fs.copyFileSync(file, file + '.bak'); } catch {} }
     fs.renameSync(tmp, file);
+    invalidateJsonCache(file);
   } catch (error) {
     try { if (fd !== undefined) fs.closeSync(fd); } catch {}
     try { fs.unlinkSync(tmp); } catch {}
@@ -66,6 +278,7 @@ function replaceFileSync(temp, target) {
     fs.copyFileSync(temp, target);
     try { fs.unlinkSync(temp); } catch {}
   }
+  invalidateJsonCache(target);
 }
 function tempStatePath(stateFile, tag) {
   return stateFile + '.' + tag + '-' + process.pid + '-' + Date.now() + '-' + crypto.randomBytes(3).toString('hex');
@@ -76,6 +289,10 @@ function withProfilesLock(task) {
   profileWriteChain = run.then(() => undefined, () => undefined);
   return run;
 }
+function listProfiles() {
+  return readProfilesStrict();
+}
+function saveProfiles(value) { writeJson(DATA, value); }
 function mutateProfiles(mutator) {
   return withProfilesLock(async () => {
     const profiles = readProfilesStrict();
@@ -85,400 +302,595 @@ function mutateProfiles(mutator) {
     return outcome;
   });
 }
-function parseSelectionUrl(value) {
-  if (typeof value !== 'string' || value.length > 2048) throw new Error('请输入完整的选课页面网址。');
-  let url;
-  try { url = new URL(value.trim()); } catch { throw new Error('选课页面网址无效。'); }
-  const gnmkdm = url.searchParams.get('gnmkdm');
-  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password ||
-      !url.pathname.includes('/xsxk/') || !/\.html$/i.test(url.pathname) ||
-      !gnmkdm || !/^[a-zA-Z0-9_-]{1,64}$/.test(gnmkdm)) {
-    throw new Error('请输入同类系统的完整选课页网址，路径需包含 /xsxk/ 和 .html，并带有 gnmkdm 参数。');
-  }
-  return { base: url.origin, indexPath: url.pathname, gnmkdm };
-}
-function selectionUrl(entry) { return entry.base + entry.indexPath + '?gnmkdm=' + encodeURIComponent(entry.gnmkdm); }
-function entryKey(profile) { return selectionUrl(profile); }
-function siteOrigin(profile) { try { return new URL(profile.base).origin; } catch { return ''; } }
-function hasUsableSession(profile) {
-  return (!profile.sessionOrigin || profile.sessionOrigin === siteOrigin(profile)) &&
-    fs.existsSync(path.join(runtimeDir(profile), 'state.json'));
-}
-function hasUsableCredentials(profile) {
-  return !profile.credentialOrigin || profile.credentialOrigin === siteOrigin(profile);
-}
-function hasStaleRuntime(profile) {
-  return (profile.sessionOrigin && profile.sessionOrigin !== siteOrigin(profile)) ||
-    (profile.templateEntry && profile.templateEntry !== entryKey(profile));
-}
-function setSelectionEntry(profile, entry) {
-  const oldOrigin = siteOrigin(profile);
-  const oldEntry = entryKey(profile);
-  const hadOrigin = Boolean(profile.base);
-  const hadEntry = Boolean(profile.base && profile.indexPath && profile.gnmkdm);
-  if (hadOrigin && oldOrigin !== entry.base && !profile.sessionOrigin) profile.sessionOrigin = oldOrigin;
-  if (hadOrigin && oldOrigin !== entry.base && !profile.credentialOrigin) profile.credentialOrigin = oldOrigin;
-  if (hadEntry && oldEntry !== selectionUrl(entry) && !profile.templateEntry) profile.templateEntry = oldEntry;
-  const changed = oldEntry !== selectionUrl(entry);
-  Object.assign(profile, entry);
-  if (changed) {
-    delete profile.loginCheck;
-    delete profile.precheck;
-    delete profile.templateCapture;
-    delete profile.routeDiscovery;
-  }
-  return changed;
-}
-function migrateLegacyProfileIds(profiles) {
-  let changed = false;
-  const seenIds = new Set();
-  const seenRuntime = new Set();
-  const validKey = value => /^[a-zA-Z0-9_-]+$/.test(String(value || ''));
-  const freshId = () => {
-    let next = profileId();
-    while (seenIds.has(next)) next = profileId();
-    return next;
-  };
-  for (const profile of profiles) {
-    const current = String(profile.id || '').trim();
-    const runtime = String(profile.runtimeId || '').trim();
-    const needsNewId = !current || current === '-' || !validKey(current) || seenIds.has(current);
-    if (needsNewId) {
-      const keepRuntime = validKey(runtime) && !seenRuntime.has(runtime);
-      const legacyRuntime = !runtime && validKey(current) && !seenRuntime.has(current);
-      if (!keepRuntime) profile.runtimeId = legacyRuntime ? current : freshId();
-      profile.id = freshId();
-      changed = true;
-    } else if (validKey(runtime) && seenRuntime.has(runtime)) {
-      profile.runtimeId = freshId();
-      changed = true;
-    } else if (runtime && !validKey(runtime)) {
-      delete profile.runtimeId;
-      changed = true;
-    }
-    seenIds.add(profile.id);
-    seenRuntime.add(validKey(profile.runtimeId) ? profile.runtimeId : profile.id);
-  }
-  return changed;
-}
-function listProfiles() {
-  return readProfilesStrict();
-}
-function saveProfiles(value) { writeJson(DATA, value); }
+
+/* ---------------------------- 领域模块装配（依赖注入） ---------------------------- */
+const profileDomain = serverProfiles.createProfileDomain({
+  fs, path, crypto, URL,
+  PROFILES, ENGINE, DATA, DEFAULT_SELECTION_ENTRY, ROUTE_DISCOVERY_TIMEOUT_MS,
+  executionPlan, conflictLib, ledgerLib, notifyLib,
+  getRunnerPool: () => runnerPool,
+  isSelfConsoleOrigin: origin => isSelfConsoleOrigin(origin),
+  readFileStatAndJson: file => readFileStatAndJson(file),
+  readJson: (file, fallback) => readJson(file, fallback),
+  writeJson: (file, value) => writeJson(file, value),
+  invalidateJsonCache: target => invalidateJsonCache(target),
+  listProfiles: () => listProfiles(),
+  getHold: profile => getHold(profile),
+  holdLabel: hold => holdLabel(hold),
+  runtimeInfo: (profile, memo) => runtimeInfo(profile, memo),
+  checkLogin: profile => checkLogin(profile),
+  hasCourseTarget: profile => hasCourseTarget(profile),
+  teachingClassIssue: profile => teachingClassIssue(profile),
+  selectionEntryIssue: profile => selectionEntryIssue(profile),
+  now: () => Date.now()
+});
+
+function isMemoObj(memo) { return profileDomain.isMemoObj(memo); }
+function parseSelectionUrl(value) { return profileDomain.parseSelectionUrl(value); }
+function selectionUrl(entry) { return profileDomain.selectionUrl(entry); }
+function selectionPageUrl(entry) { return profileDomain.selectionPageUrl(entry); }
+function entryKey(profile) { return profileDomain.entryKey(profile); }
+function siteOrigin(profile) { return profileDomain.siteOrigin(profile); }
+function normUser(value) { return profileDomain.normUser(value); }
+function maskAccount(value) { return profileDomain.maskAccount(value); }
+function accountKey(profile) { return profileDomain.accountKey(profile); }
+function accountHash(profile, memo) { return profileDomain.accountHash(profile, memo); }
+function readSessionMeta(profile, memo) { return profileDomain.readSessionMeta(profile, memo); }
+function writeSessionMeta(profile) { return profileDomain.writeSessionMeta(profile); }
+function isMetaIdentityValid(profile, meta, memo) { return profileDomain.isMetaIdentityValid(profile, meta, memo); }
+function hasUsableSession(profile, memo) { return profileDomain.hasUsableSession(profile, memo); }
+function hasUsableCredentials(profile) { return profileDomain.hasUsableCredentials(profile); }
+function hasStaleRuntime(profile, memo) { return profileDomain.hasStaleRuntime(profile, memo); }
+function setSelectionEntry(profile, entry) { return profileDomain.setSelectionEntry(profile, entry); }
+function migrateLegacyProfileIds(profiles) { return profileDomain.migrateLegacyProfileIds(profiles); }
+function profileId() { return profileDomain.profileId(); }
+function defaultProfile(name) { return profileDomain.defaultProfile(name); }
+function nextStartOrder(profiles) { return profileDomain.nextStartOrder(profiles); }
+function runtimeDir(profileOrId) { return profileDomain.runtimeDir(profileOrId); }
+function updateEditableProfile(profile, updates) { return profileDomain.updateEditableProfile(profile, updates); }
+function clearSensitiveRuntimeData(profileOrId) { return profileDomain.clearSensitiveRuntimeData(profileOrId); }
+function resolveKklxdm(profile) { return profileDomain.resolveKklxdm(profile); }
+function copyEngine(dir) { return profileDomain.copyEngine(dir); }
+function writeRuntime(profile, dryRunOverride) { return profileDomain.writeRuntime(profile, dryRunOverride); }
+function friendlyPrecheckMessage(message) { return profileDomain.friendlyPrecheckMessage(message); }
+function sameOrigin(url, base) { return profileDomain.sameOrigin(url, base); }
+function looksLikeLoginPage(text, url) { return profileDomain.looksLikeLoginPage(text, url); }
+function looksLikeJsonText(value) { return profileDomain.looksLikeJsonText(value); }
+function looksLikeAuthenticatedPortal(text) { return profileDomain.looksLikeAuthenticatedPortal(text); }
+function classifyUnavailableSelection(profile, fallbackMessage, fallbackNotice) { return profileDomain.classifyUnavailableSelection(profile, fallbackMessage, fallbackNotice); }
+function routeRefreshHint(profile, memo) { return profileDomain.routeRefreshHint(profile, memo); }
+function appendProfileHistory(profile, type, status, message) { return profileDomain.appendProfileHistory(profile, type, status, message); }
+function readTemplateInfo(profile, memo) { return profileDomain.readTemplateInfo(profile, memo); }
+function templateFingerprint(profile, memo) { return profileDomain.templateFingerprint(profile, memo); }
+function precheckInputKey(profile, memo) { return profileDomain.precheckInputKey(profile, memo); }
+function isPrecheckCurrent(profile, memo) { return profileDomain.isPrecheckCurrent(profile, memo); }
+function queryTemplateState(profile, memo) { return profileDomain.queryTemplateState(profile, memo); }
+function hasCapturedTemplate(profile, memo) { return profileDomain.hasCapturedTemplate(profile, memo); }
+function isProfileReady(profile, memo) { return profileDomain.isProfileReady(profile, memo); }
+function readinessLabel(profile, memo) { return profileDomain.readinessLabel(profile, memo); }
+function normalizedRouteDiscovery(profile) { return profileDomain.normalizedRouteDiscovery(profile); }
+function readinessDetails(profile, memo) { return profileDomain.readinessDetails(profile, memo); }
+function recordPrecheckLoginState(profile, result) { return profileDomain.recordPrecheckLoginState(profile, result); }
+function profileSummary(profile) { return profileDomain.profileSummary(profile); }
+function readinessReport() { return profileDomain.readinessReport(); }
+
 try {
   const startupProfiles = readProfilesStrict();
-  if (migrateLegacyProfileIds(startupProfiles)) saveProfiles(startupProfiles);
+  if (migrateLegacyProfileIds(startupProfiles)) {
+    try { saveProfiles(startupProfiles); }
+    catch (err) {
+      profileMigrationError = Object.assign(new Error('旧档案目录隔离迁移保存失败，请检查磁盘和权限后重启控制台。'), { statusCode: 500, code: 'DATA_CORRUPTED' });
+      throw profileMigrationError;
+    }
+  }
 } catch (error) {
   console.error('档案数据读取失败：' + (error && error.message || error));
 }
-function profileId() { return `profile-${crypto.randomUUID()}`; }
-function defaultProfile(name) {
-  return {
-    id: profileId(), name: String(name || '新账号'),
-    ...DEFAULT_SELECTION_ENTRY,
-    kch: '', jxb: '', kw: '', njdm_id: '', intervalSec: 2.5, startOrder: 0, dryRun: true,
-    loginUsername: '', loginPassword: ''
-  };
+
+const precheckDomain = serverPrecheck.createPrecheckDomain({
+  path,
+  getPlaywright: () => getPlaywright(),
+  matchLib,
+  requestParams,
+  readJson: (file, fallback) => readJson(file, fallback),
+  listProfiles: () => listProfiles(),
+  mutateProfiles: mutator => mutateProfiles(mutator),
+  runtimeDir: p => runtimeDir(p),
+  entryKey: p => entryKey(p),
+  accountKey: p => accountKey(p),
+  sameOrigin: (u, b) => sameOrigin(u, b),
+  hasUsableSession: (p, m) => hasUsableSession(p, m),
+  hasCapturedTemplate: (p, m) => hasCapturedTemplate(p, m),
+  resolveKklxdm: p => resolveKklxdm(p),
+  precheckInputKey: (p, m) => precheckInputKey(p, m),
+  hasCourseTarget: p => hasCourseTarget(p),
+  teachingClassIssue: p => teachingClassIssue(p),
+  selectionEntryIssue: p => selectionEntryIssue(p),
+  getHold: p => getHold(p),
+  checkRestriction: (p, s, d) => checkRestriction(p, s, d),
+  runtimeInfo: (p, m) => runtimeInfo(p, m),
+  looksLikeLoginPage: (t, u) => looksLikeLoginPage(t, u),
+  looksLikeJsonText: v => looksLikeJsonText(v),
+  looksLikeAuthenticatedPortal: t => looksLikeAuthenticatedPortal(t),
+  classifyUnavailableSelection: (p, m, n) => classifyUnavailableSelection(p, m, n),
+  recordPrecheckLoginState: (p, r) => recordPrecheckLoginState(p, r),
+  appendProfileHistory: (p, t, s, m) => appendProfileHistory(p, t, s, m),
+  precheck: p => precheck(p),
+  checkLogin: p => checkLogin(p),
+  getBatchPrecheckRunning: () => batchPrecheckRunning,
+  setBatchPrecheckRunning: v => { batchPrecheckRunning = v; },
+  setBatchPrecheckProgress: v => { batchPrecheckProgress = v; },
+  getBatchLoginCheckRunning: () => batchLoginCheckRunning,
+  setBatchLoginCheckRunning: v => { batchLoginCheckRunning = v; },
+  setBatchLoginCheckProgress: v => { batchLoginCheckProgress = v; },
+  setTimeout: (...a) => setTimeout(...a),
+  now: () => Date.now()
+});
+
+function normalizeTeachingClass(value) { return precheckDomain.normalizeTeachingClass(value); }
+function matchesTeachingClass(course, target) { return precheckDomain.matchesTeachingClass(course, target); }
+function matchesProfileCourse(course, profile) { return precheckDomain.matchesProfileCourse(course, profile); }
+function matchedTeachingClass(course, profile) { return precheckDomain.matchedTeachingClass(course, profile); }
+function splitTargetList(value) { return precheckDomain.splitTargetList(value); }
+function matchedSecondTeachingClass(course, profile) { return precheckDomain.matchedSecondTeachingClass(course, profile); }
+function matchesSecondCourse(course, profile) { return precheckDomain.matchesSecondCourse(course, profile); }
+function teachingClassMatchEvidence(course, target) { return precheckDomain.teachingClassMatchEvidence(course, target); }
+function precheckMatchResult(profile, hit) { return precheckDomain.precheckMatchResult(profile, hit); }
+function precheckDualResult(profile, firstHit, secondHit) { return precheckDomain.precheckDualResult(profile, firstHit, secondHit); }
+function precheck(profile) { return precheckDomain.precheck(profile); }
+function checkLogin(profile) { return precheckDomain.checkLogin(profile); }
+function checkAllLoginProfiles() { return precheckDomain.checkAllLoginProfiles(); }
+function precheckAllProfiles() { return precheckDomain.precheckAllProfiles(); }
+function setAllDryRun(enabled) { return precheckDomain.setAllDryRun(enabled); }
+
+const inspectorDomain = serverInspector.createInspectorDomain({
+  isClosing: () => closingDashboard,
+  isTaskActive: id => running.has(id) || scheduled.has(id),
+  fs, path, URL,
+  getPlaywright: () => getPlaywright(),
+  localBrowserLaunchOptions: () => localBrowserLaunchOptions(),
+  ROUTE_DISCOVERY_TIMEOUT_MS,
+  requestParams, protection, verification, sliderLib, inspectorSlider,
+  inspectors, openingInspectors, inspectorEpochs,
+  readJson: (file, fallback) => readJson(file, fallback),
+  writeJson: (file, value) => writeJson(file, value),
+  replaceFileSync: (tmp, dst) => replaceFileSync(tmp, dst),
+  tempStatePath: (sf, tag) => tempStatePath(sf, tag),
+  listProfiles: () => listProfiles(),
+  mutateProfiles: mutator => mutateProfiles(mutator),
+  runtimeDir: p => runtimeDir(p),
+  selectionPageUrl: e => selectionPageUrl(e),
+  entryKey: p => entryKey(p),
+  siteOrigin: p => siteOrigin(p),
+  normUser: v => normUser(v),
+  accountKey: p => accountKey(p),
+  accountHash: (p, m) => accountHash(p, m),
+  writeSessionMeta: (p, pending) => profileDomain.writeSessionMeta(p, pending),
+  hasUsableSession: (p, m) => hasUsableSession(p, m),
+  hasUsableCredentials: p => hasUsableCredentials(p),
+  hasCapturedTemplate: (p, m) => hasCapturedTemplate(p, m),
+  setSelectionEntry: (p, e) => setSelectionEntry(p, e),
+  sameOrigin: (u, b) => sameOrigin(u, b),
+  looksLikeLoginPage: (t, u) => looksLikeLoginPage(t, u),
+  getHold: p => getHold(p),
+  holdLabel: h => holdLabel(h),
+  pauseRestricted: (p, k, s) => pauseRestricted(p, k, s),
+  closeInspection: (id, opts) => closeInspection(id, opts),
+  setTimeout: (...a) => setTimeout(...a),
+  clearTimeout: (...a) => clearTimeout(...a),
+  clearInterval: (...a) => clearInterval(...a),
+  sliderLog: (id, msg, level) => logSliderEvent(id, msg && level === 'warn' ? '⚠ ' + msg : msg),
+  now: () => Date.now()
+});
+
+function closeInspection(id, options) { return inspectorDomain.closeInspection(id, options); }
+function updateTemplateCapture(profileIdVal, value) { return inspectorDomain.updateTemplateCapture(profileIdVal, value); }
+function pageHasLoginForm(page) { return inspectorDomain.pageHasLoginForm(page); }
+function persistAuthenticatedInspectorSession(entry, profile, context, stateFile, selectionAvailable) {
+  return inspectorDomain.persistAuthenticatedInspectorSession(entry, profile, context, stateFile, selectionAvailable);
 }
-function nextStartOrder(profiles) {
-  let max = -1;
-  for (const profile of profiles) {
-    const value = Number(profile.startOrder);
-    if (Number.isFinite(value)) max = Math.max(max, value);
-  }
-  return max + 1;
+function attemptAutomaticQuery(entry, profile, page) { return inspectorDomain.attemptAutomaticQuery(entry, profile, page); }
+function emptyLoginFill() { return inspectorDomain.emptyLoginFill(); }
+function fillSavedLogin(page, profile, options) { return inspectorDomain.fillSavedLogin(page, profile, options); }
+function beginSavedLoginFill(entry, page, profile, options) { return inspectorDomain.beginSavedLoginFill(entry, page, profile, options); }
+function friendlyPageOpenWarning(error) { return inspectorDomain.friendlyPageOpenWarning(error); }
+function navigateWithSavedLogin(entry, profile, targetUrl) { return inspectorDomain.navigateWithSavedLogin(entry, profile, targetUrl); }
+function loginFillResult(loginFill) { return inspectorDomain.loginFillResult(loginFill); }
+function prepareCapturedTemplates(profile, templates, query, overwriteCtx) {
+  return inspectorDomain.prepareCapturedTemplates(profile, templates, query, overwriteCtx);
 }
-function runtimeDir(profileOrId) {
-  let key;
-  if (profileOrId && typeof profileOrId === 'object') key = profileOrId.runtimeId || profileOrId.id;
-  else {
-    const id = String(profileOrId || '');
-    const profile = listProfiles().find(item => item.id === id);
-    key = profile ? (profile.runtimeId || profile.id) : id;
-  }
-  key = String(key || '').trim();
-  if (!/^[a-zA-Z0-9_-]+$/.test(key)) throw new Error('Invalid profile runtime key');
-  return path.join(PROFILES, key);
-}
-const EDITABLE_PROFILE_FIELDS = new Set([
-  'name', 'loginUsername', 'loginPassword', 'jxb', 'kw', 'njdm_id',
-  'intervalSec', 'startOrder', 'dryRun', 'base', 'indexPath', 'gnmkdm'
-]);
-function updateEditableProfile(profile, updates) {
-  if (!updates || typeof updates !== 'object' || Array.isArray(updates)) throw new Error('档案配置格式错误。');
-  const entry = { base: profile.base, indexPath: profile.indexPath, gnmkdm: profile.gnmkdm };
-  let username;
-  let password;
-  for (const [key, value] of Object.entries(updates)) {
-    if (!EDITABLE_PROFILE_FIELDS.has(key)) continue;
-    if (key === 'dryRun') {
-      if (typeof value !== 'boolean') throw new Error('干跑设置格式错误。');
-      profile[key] = value;
-      continue;
-    }
-    if (key === 'intervalSec' || key === 'startOrder') {
-      const number = Number(value);
-      if (!Number.isFinite(number) || (key === 'intervalSec' && number < 1)) throw new Error('查询间隔或启动顺序格式错误。');
-      profile[key] = number;
-      continue;
-    }
-    if (typeof value !== 'string' || value.length > 1000) throw new Error('档案配置格式错误。');
-    if (key === 'loginUsername') { username = value; continue; }
-    if (key === 'loginPassword') { password = value; continue; }
-    if (key === 'base') {
-      if (!value && !entry.base) continue;
-      let parsed;
-      try { parsed = new URL(value); } catch { throw new Error('教务系统根地址无效。'); }
-      if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password || parsed.search || parsed.hash) throw new Error('教务系统根地址只能使用 HTTP 或 HTTPS。');
-      entry.base = value.replace(/\/+$/, '');
-      continue;
-    }
-    if (key === 'indexPath') {
-      if (!value && !entry.indexPath) continue;
-      if (!value.startsWith('/') || value.startsWith('//') || /[?#]/.test(value)) throw new Error('选课页面路径无效。');
-      entry.indexPath = value;
-      continue;
-    }
-    if (key === 'gnmkdm') {
-      if (!value && !entry.gnmkdm) continue;
-      if (!/^[a-zA-Z0-9_-]{1,64}$/.test(value)) throw new Error('功能代码格式错误。');
-      entry.gnmkdm = value;
-      continue;
-    }
-    profile[key] = value;
-  }
-  setSelectionEntry(profile, entry);
-  if (hasUsableCredentials(profile)) {
-    if (username !== undefined) profile.loginUsername = username;
-    if (password) profile.loginPassword = password;
-  } else if (password || (username && username !== profile.loginUsername)) {
-    profile.loginUsername = username || '';
-    profile.loginPassword = password || '';
-    profile.credentialOrigin = siteOrigin(profile);
-  }
-}
-function clearSensitiveRuntimeData(profileOrId) {
-  const dir = runtimeDir(profileOrId);
-  for (const name of ['state.json', 'templates.json', 'config.json', 'templates.json.bak', 'config.json.bak', 'grab.log', 'grab.prev.log']) {
-    const file = path.join(dir, name);
-    try { if (fs.existsSync(file)) fs.writeFileSync(file, '', 'utf8'); } catch {}
-  }
-}
-function resolveKklxdm(profile) {
-  if (!hasCapturedTemplate(profile)) return '';
-  const templates = readJson(path.join(runtimeDir(profile), 'templates.json'), null);
-  const captured = String(templates && templates.query && templates.query.kklxdm || '').trim();
-  // 类别只能以网页真实 PartDisplay 请求为准，避免旧配置覆盖当前选课栏目。
-  return captured;
-}
-function copyEngine(dir) {
-  const grab = path.join(ENGINE, 'grab.js');
-  const lib = path.join(ENGINE, 'lib');
-  if (!fs.existsSync(grab) || !fs.existsSync(lib)) throw new Error('引擎文件缺失。请先按下方“安装/更新引擎”说明完成初始化。');
-  fs.copyFileSync(grab, path.join(dir, 'grab.js'));
-  fs.cpSync(lib, path.join(dir, 'lib'), { recursive: true });
-}
-function writeRuntime(profile, dryRunOverride) {
-  const dir = runtimeDir(profile);
-  fs.mkdirSync(dir, { recursive: true });
-  copyEngine(dir);
-  writeJson(path.join(dir, 'config.json'), {
-    base: profile.base, indexPath: profile.indexPath, gnmkdm: profile.gnmkdm,
-    targets: { kch: '', jxb: profile.jxb, kw: profile.kw, njdm_id: profile.njdm_id },
-    intervalSec: Number(profile.intervalSec) || 2.5, kklxdm: resolveKklxdm(profile),
-    dryRun: typeof dryRunOverride === 'boolean' ? dryRunOverride : Boolean(profile.dryRun), headless: false, managedLog: true, loginTimeoutMin: 5,
-    login: { username: hasUsableCredentials(profile) ? String(profile.loginUsername || '') : '', password: hasUsableCredentials(profile) ? String(profile.loginPassword || '') : '' }, logFile: 'grab.log', stateFile: 'state.json', templatesFile: 'templates.json',
-    notify: { webhook: '', beep: true }
-  });
-  return dir;
-}
-function selectionStatus(id) {
-  const text = logs(id);
-  if (/\[成功\]\s*抢课成功|\[已选\].*已在你的已选课表中/.test(text)) return '已选中';
-  if (running.has(id)) return '查询中';
-  return '未选中';
-}
-function friendlyPrecheckMessage(message) {
-  const text = String(message || '').trim();
-  if (!text) return '';
-  if (/Unexpected end of JSON input|JSON\.parse/i.test(text)) return '教务系统没有返回完整的课程数据，请在选课页面点一次查询后再校验。';
-  if (/fetch failed|ECONNREFUSED|ENOTFOUND|ETIMEDOUT|timeout/i.test(text)) return '连接教务系统超时或失败，请检查网络后重新校验。';
-  if (/[A-Za-z]{3,}/.test(text) && !/[\u4e00-\u9fff]/.test(text)) return '校验时出现系统异常，请重新登录并在选课页面点一次查询后再校验。';
-  return text;
-}
-function sameOrigin(url, base) {
-  try { return new URL(url).origin === new URL(base).origin; } catch { return false; }
-}
-function looksLikeLoginPage(text, url) {
-  const source = String(text || '');
-  let pathname = '';
-  try { pathname = new URL(url).pathname; } catch {}
-  return /type\s*=\s*["']password|验证码|统一身份认证|用户登录/.test(source) || /(?:^|\/)(?:login|auth|sso)(?:[\/?#]|$)/i.test(pathname);
-}
-function looksLikeJsonText(value) {
-  const trimmed = String(value || '').trim();
-  if (!trimmed) return false;
-  if (trimmed.charAt(0) === '{' || trimmed.charAt(0) === '[') return true;
-  try { JSON.parse(trimmed); return true; } catch { return false; }
-}
-function looksLikeAuthenticatedPortal(text) {
-  return /退出登录|退出系统|安全退出|注销登录|\blog\s*out\b|\bsign\s*out\b/i.test(String(text || ''));
-}
-async function classifyUnavailableSelection(profile, fallbackMessage) {
-  const login = await checkLogin(profile);
-  if (login.status === '登录有效' && login.selectionAvailable === false) {
-    return { status: '待开放', message: '登录会话有效；当前选课入口或课程查询暂未开放。', selectionAvailable: false };
-  }
-  if (login.status === '需要登录') return { status: '需要登录', message: login.message || '登录会话无效，请重新登录。' };
-  return { status: '校验失败', message: fallbackMessage };
-}
-function routeRefreshHint(profile) {
-  const result = profile.precheck;
-  if (!result || result.status !== '校验失败') return '';
-  if (!hasUsableSession(profile) || !hasCapturedTemplate(profile)) return '';
-  return '已有登录会话和查询模板，但校验未获得可用课程数据；若学校选课页能正常进入，请点击“重新识别选课入口”。';
-}
-function appendProfileHistory(profile, type, status, message) {
-  const history = Array.isArray(profile.history) ? profile.history : [];
-  history.unshift({ at: new Date().toISOString(), type, status, message: String(message || '').slice(0, 160) });
-  profile.history = history.slice(0, 8);
-}
-function precheckInputKey(profile) {
-  return [entryKey(profile), String(profile.jxb || ''), String(profile.kw || ''), String(profile.njdm_id || '')].join('\n');
-}
-function queryTemplateState(profile) {
-  const file = path.join(runtimeDir(profile), 'templates.json');
-  if (profile.templateEntry && profile.templateEntry !== entryKey(profile)) return { status: 'stale', query: false };
-  if (!fs.existsSync(file)) return { status: 'missing', query: false };
+function watchInspection(entry, profile, page) { return inspectorDomain.watchInspection(entry, profile, page); }
+function observeInspection(entry, profile, response) { return inspectorDomain.observeInspection(entry, profile, response); }
+function otherVerificationVisible(page) { return inspectorDomain.otherVerificationVisible(page); }
+function clickInspectionQuery(page) { return inspectorDomain.clickInspectionQuery(page); }
+function inspectionSliderPresent(page) { return inspectorDomain.inspectionSliderPresent(page); }
+function scheduleInspectionAutopilot(entry, profile, page) { return inspectorDomain.scheduleInspectionAutopilot(entry, profile, page); }
+function installInspectionSliderWatch(entry, profile) { return inspectorDomain.installInspectionSliderWatch(entry, profile); }
+function openSelectionPageInternal(profile) { return inspectorDomain.openSelectionPageInternal(profile); }
+function openSelectionPage(profile) { return inspectorDomain.openSelectionPage(profile); }
+function discoverSelectionRoute(profile) { return inspectorDomain.discoverSelectionRoute(profile); }
+
+/* ---------------------------- 保护状态与运行态汇总 ---------------------------- */
+// 限制仅从结构化响应事件产生。保护状态独立于档案设置，重启后仍阻止自动启动。
+const protectionFile = path.join(PROFILES, 'protection.json');
+const safetyState = {
+  protection: null,
+  protectionWriteFailure: null,
+  schedule: null
+};
+const validProtectionKinds = new Set(Object.keys(protection.reasons || {}));
+function loadProtectionStrict(file) {
+  let raw;
   try {
-    const value = JSON.parse(fs.readFileSync(file, 'utf8'));
-    return { status: value && value.query ? 'ready' : 'incomplete', query: Boolean(value && value.query) };
+    raw = fs.readFileSync(file, 'utf8');
+  } catch (err) {
+    if (err && err.code === 'ENOENT') return { status: 'missing', items: [], issue: null };
+    return {
+      status: 'io_error',
+      items: [],
+      issue: {
+        status: 'io_error',
+        message: '无法读取保护状态文件 protection.json，已全局暂停自动与手动启动以防失去保护。',
+        error: String(err && err.code || err && err.message || 'IO_ERROR'),
+        detectedAt: new Date().toISOString(),
+        validCount: 0,
+        invalidCount: 0
+      }
+    };
+  }
+  if (!raw.trim()) {
+    return {
+      status: 'corrupted',
+      items: [],
+      issue: {
+        status: 'corrupted',
+        message: '保护状态文件 protection.json 为空或被截断，已保留原文件未覆盖，并全局暂停启动。',
+        detectedAt: new Date().toISOString(),
+        validCount: 0,
+        invalidCount: 1
+      }
+    };
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
   } catch {
-    return { status: 'invalid', query: false };
+    return {
+      status: 'corrupted',
+      items: [],
+      issue: {
+        status: 'corrupted',
+        message: '保护状态文件 protection.json JSON 格式损坏，已保留原文件未覆盖，并全局暂停启动。',
+        detectedAt: new Date().toISOString(),
+        validCount: 0,
+        invalidCount: 1
+      }
+    };
   }
-}
-function hasCapturedTemplate(profile) { return queryTemplateState(profile).query; }
-function isProfileReady(profile) {
-  const precheckStatus = profile.precheck && profile.precheck.status;
-  return hasCourseTarget(profile) && hasUsableSession(profile) && hasCapturedTemplate(profile) && profile.loginCheck && profile.loginCheck.status === '登录有效' && (precheckStatus === '匹配成功' || precheckStatus === '待开放');
-}
-function readinessLabel(profile) {
-  if (!hasCourseTarget(profile)) return '缺少教学班 ID';
-  if (!hasUsableSession(profile)) return '需要登录';
-  if (profile.loginCheck && profile.loginCheck.status === '需要登录') return '需要登录';
-  if (!hasCapturedTemplate(profile)) {
-    if (profile.loginCheck && profile.loginCheck.status === '登录有效' && profile.loginCheck.selectionAvailable === false) return '等待选课开放';
-    if (profile.loginCheck && profile.loginCheck.status === '检查失败') return '等待系统响应';
-    return '需要初始化';
+  if (!Array.isArray(parsed)) {
+    return {
+      status: 'corrupted',
+      items: [],
+      issue: {
+        status: 'corrupted',
+        message: '保护状态文件 protection.json 结构异常（不是数组），已保留原文件未覆盖，并全局暂停启动。',
+        detectedAt: new Date().toISOString(),
+        validCount: 0,
+        invalidCount: 1
+      }
+    };
   }
-  if (!profile.loginCheck || profile.loginCheck.status !== '登录有效') return '待登录检查';
-  if (isProfileReady(profile)) return '可启动';
-  return '待预检';
-}
-function normalizedRouteDiscovery(profile) {
-  const route = profile.routeDiscovery;
-  if (!route) return null;
-  if (!route.verifiedAt && route.status === '等待真实选课查询') {
-    const started = Date.parse(route.startedAt || '');
-    if (!Number.isFinite(started) || Date.now() - started > ROUTE_DISCOVERY_TIMEOUT_MS) {
-      return { ...route, status: '识别已超时', message: '选课入口识别已超时，请重新点击“重新识别选课入口”，并在打开的窗口里进入选课页点一次查询。' };
+  const items = [];
+  let invalidCount = 0;
+  for (const h of parsed) {
+    if (h && typeof h === 'object' && !Array.isArray(h) &&
+        typeof h.id === 'string' && h.id.trim() &&
+        typeof h.origin === 'string' && h.origin.trim() &&
+        validProtectionKinds.has(h.kind) &&
+        Number.isFinite(h.at) && h.at > 0 &&
+        (h.batch === undefined || typeof h.batch === 'boolean')) {
+      items.push(h);
+    } else {
+      invalidCount++;
     }
   }
-  return route;
-}
-function readinessDetails(profile) {
-  const details = [];
-  const targetIssue = teachingClassIssue(profile);
-  const precheckStatus = profile.precheck && profile.precheck.status;
-  if (targetIssue) details.push(targetIssue);
-  if (!hasUsableSession(profile)) details.push('当前选课地址没有可复用的登录会话，请启动后完成登录。');
-  else if (profile.loginCheck && profile.loginCheck.status === '需要登录') details.push(profile.loginCheck.message || '登录会话已失效，请重新登录。');
-  else if (profile.loginCheck && profile.loginCheck.status === '检查失败') details.push(profile.loginCheck.message || '本地会话已保存，但暂时无法连接教务系统验证。');
-  else if (!profile.loginCheck || profile.loginCheck.status !== '登录有效') details.push('尚未完成登录检查或预选校验。');
-  const templateState = queryTemplateState(profile);
-  if (!templateState.query) {
-    if (templateState.status === 'stale') details.push('旧选课地址的查询模板已隔离，请在新选课页面查询一次。');
-    else if (templateState.status === 'invalid') details.push('已保存的查询模板不完整，请打开选课页后重新查询一次。');
-    else if (profile.loginCheck && profile.loginCheck.status === '登录有效' && profile.loginCheck.selectionAvailable === false) details.push('登录会话已保存；当前选课入口尚未开放，开放后再进入选课页查询一次即可完成初始化。');
-    else details.push((profile.templateCapture && profile.templateCapture.message) || '尚未采集选课页面的查询参数，请完成一次选课页查询。');
+  if (invalidCount > 0) {
+    return {
+      status: 'corrupted',
+      items,
+      issue: {
+        status: 'corrupted',
+        message: `保护状态文件 protection.json 含 ${invalidCount} 条异常记录，已保留可读记录与原文件未覆盖，并全局暂停启动。`,
+        detectedAt: new Date().toISOString(),
+        validCount: items.length,
+        invalidCount
+      }
+    };
   }
-  if (precheckStatus === '未匹配') details.push('已查询到课程列表，但未找到与教学班 ID 完全一致的课程。');
-  else if (precheckStatus === '校验失败' || precheckStatus === '异常') details.push(friendlyPrecheckMessage(profile.precheck && profile.precheck.message) || '预选校验未完成，请查看日志。');
-  else if (!precheckStatus) details.push('尚未进行预选校验。');
-  const routeDiscovery = normalizedRouteDiscovery(profile);
-  if (routeDiscovery && !routeDiscovery.verifiedAt) details.push(routeDiscovery.message || '正在等待从真实选课查询中确认入口。');
-  if (!details.length && isProfileReady(profile)) details.push('教学班 ID、登录会话、查询模板和预选状态均已就绪。');
-  return details;
+  return { status: 'ok', items, issue: null };
 }
-function recordPrecheckLoginState(profile, result) {
-  if (result.status === '匹配成功' || result.status === '待开放' || result.status === '未匹配') {
-    profile.loginCheck = { status: '登录有效', message: result.selectionAvailable === false ? '登录会话有效；选课入口暂未开放。' : '预选校验已验证选课会话。', selectionAvailable: result.selectionAvailable !== false, checkedAt: new Date().toISOString() };
-    if (result.selectionAvailable === false && !hasCapturedTemplate(profile)) {
-      profile.templateCapture = {
-        ...(profile.templateCapture || {}),
-        status: '等待选课开放',
-        message: '登录会话已保存；当前选课入口尚未开放，开放后进入选课页查询一次即可。',
-        updatedAt: new Date().toISOString()
-      };
+const initialProtection = loadProtectionStrict(protectionFile);
+if (initialProtection.issue) {
+  safetyState.protection = initialProtection.issue;
+  console.error('[安全保护] ' + initialProtection.issue.message);
+}
+const holds = new Map(initialProtection.items.map(h => [h.id, h]));
+const recentRestrictions = new Map();
+const restrictionWindow = 30000;
+function isGlobalSafetyBlocked() {
+  return Boolean(safetyState.protection || safetyState.protectionWriteFailure);
+}
+const ledgerSafetyCache = new Map();
+const LEDGER_STAT_TTL_MS = 2000;
+function invalidateLedgerSafetyCache(profileIdOrFile) {
+  cachedSafetySnapshot = null;
+  cachedSafetyAt = 0;
+  if (!profileIdOrFile) { ledgerSafetyCache.clear(); return; }
+  const needle = String(profileIdOrFile);
+  for (const k of ledgerSafetyCache.keys()) {
+    if (k.includes(needle)) ledgerSafetyCache.delete(k);
+  }
+}
+function inspectProfileLedgerSafety(profile, opts) {
+  if (!profile) return { ok: true, status: 'missing', pendingDrops: 0, corruptedCount: 0, error: '' };
+  try {
+    const lf = path.join(runtimeDir(profile), ledgerLib.DEFAULT_LEDGER_FILE);
+    const accHash = accountHash(profile);
+    const legHash = legacyAccountHashFor(profile);
+    const filter = accHash ? { accountHash: accHash, ...(legHash ? { legacyAccountHash: legHash } : {}) } : {};
+    const cacheKey = normalizeCachePath(lf) + '|' + accHash + '|' + legHash;
+    const nowMs = Date.now();
+    const useTtl = Boolean(opts && opts.useTtl);
+    const cached = ledgerSafetyCache.get(cacheKey);
+    if (useTtl && cached && (nowMs - cached.checkedAt) < LEDGER_STAT_TTL_MS) {
+      return cached.value;
+    }
+    let statKey = 'missing';
+    if (typeof fs.statSync === 'function') {
+      let st;
+      try { st = fs.statSync(lf, { throwIfNoEntry: false }); } catch { st = null; }
+      statKey = st ? `${st.mtimeMs}:${st.ctimeMs}:${st.size}:${st.ino || 0}` : 'missing';
+      if (cached && cached.key === statKey) {
+        cached.checkedAt = nowMs;
+        return cached.value;
+      }
+    }
+    let value;
+    if (statKey === 'missing') {
+      value = { ok: true, status: 'missing', pendingDrops: 0, corruptedCount: 0, error: '', corruptedLines: [] };
+    } else {
+      const l = ledgerLib.createLedger({ fs, filePath: lf });
+      const info = l.inspect(filter);
+      const pendingDrops = info.pending && Array.isArray(info.pending.pendingDrops) ? info.pending.pendingDrops.length : 0;
+      const blocked = !info.ok || pendingDrops > 0;
+      let reason = '';
+      if (info.status === 'corrupted') reason = `提交台账损坏（${info.corruptedLines.length} 行异常），已暂停该账号并保留原文件`;
+      else if (info.status === 'io_error') reason = info.error || '提交台账读取失败，已暂停该账号';
+      else if (pendingDrops > 0) reason = `存在 ${pendingDrops} 条结果未知的退课记录，已暂停该账号`;
+      value = { ok: !blocked, status: info.status, pendingDrops, corruptedCount: info.corruptedLines ? info.corruptedLines.length : 0, error: reason, corruptedLines: info.corruptedLines || [] };
+    }
+    if (ledgerSafetyCache.size >= JSON_FILE_CACHE_MAX) {
+      const firstKey = ledgerSafetyCache.keys().next().value;
+      if (firstKey !== undefined) ledgerSafetyCache.delete(firstKey);
+    }
+    ledgerSafetyCache.set(cacheKey, { key: statKey, value, checkedAt: nowMs });
+    return value;
+  } catch (err) {
+    return { ok: false, status: 'io_error', pendingDrops: 0, corruptedCount: 0, error: '无法检查提交台账状态，已暂停该账号', corruptedLines: [] };
+  }
+}
+let cachedSafetySnapshot = null;
+let cachedSafetyAt = 0;
+function invalidateSafetySnapshotCache() {
+  cachedSafetySnapshot = null;
+  cachedSafetyAt = 0;
+}
+function buildSafetySnapshot(profilesOverride, opts) {
+  const useTtl = Boolean(opts && opts.useTtl);
+  const nowMs = Date.now();
+  if (useTtl && cachedSafetySnapshot && (nowMs - cachedSafetyAt) < LEDGER_STAT_TTL_MS &&
+      cachedSafetySnapshot.blockedGlobal === isGlobalSafetyBlocked() &&
+      cachedSafetySnapshot.protection === safetyState.protection &&
+      cachedSafetySnapshot.protectionWriteFailure === safetyState.protectionWriteFailure &&
+      cachedSafetySnapshot.schedule === safetyState.schedule) {
+    return cachedSafetySnapshot;
+  }
+  const ledgerIssues = [];
+  let profs = Array.isArray(profilesOverride) ? profilesOverride : [];
+  if (!Array.isArray(profilesOverride)) {
+    try { profs = listProfiles(); } catch {}
+  }
+  for (const p of profs) {
+    const info = inspectProfileLedgerSafety(p, opts);
+    if (!info.ok) {
+      ledgerIssues.push({
+        id: p.id,
+        name: p.name || p.id,
+        status: info.status,
+        pendingDrops: info.pendingDrops,
+        corruptedCount: info.corruptedCount,
+        message: info.error
+      });
     }
   }
-  else if (result.status === '需要登录') profile.loginCheck = { status: '需要登录', message: result.message, checkedAt: new Date().toISOString() };
-  else if ((result.status === '校验失败' || result.status === '异常') && hasUsableSession(profile)) profile.loginCheck = { status: '检查失败', message: '本地登录会话已保存，但暂时无法连接教务系统验证。', checkedAt: new Date().toISOString() };
+  const snap = {
+    blockedGlobal: isGlobalSafetyBlocked(),
+    protection: safetyState.protection,
+    protectionWriteFailure: safetyState.protectionWriteFailure,
+    schedule: safetyState.schedule,
+    ledgerIssues,
+    guidance: isGlobalSafetyBlocked() || safetyState.schedule || ledgerIssues.length
+      ? '请先保留现有文件并人工核对学校已选课表及异常原因，再使用恢复按钮备份原件并清除告警。程序不会静默解锁或覆盖损坏文件。'
+      : ''
+  };
+  if (useTtl) {
+    cachedSafetySnapshot = snap;
+    cachedSafetyAt = nowMs;
+  }
+  return snap;
 }
-function profileSummary(profile) {
-  const dir = runtimeDir(profile);
-  const templateFile = path.join(dir, 'templates.json');
-  const template = readJson(templateFile, null);
-  const templateState = queryTemplateState(profile);
-  const hasQueryTemplate = templateState.query;
-  const { loginPassword, runtimeId, credentialOrigin, sessionOrigin, templateEntry, ...safeProfile } = profile;
+function backupCorruptedFile(file) {
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+  const backupPath = `${file}.corrupt-${stamp}-${crypto.randomBytes(2).toString('hex')}.bak`;
+  if (fs.existsSync(file)) fs.copyFileSync(file, backupPath);
+  return backupPath;
+}
+function persistProtectionSnapshot() {
+  if (safetyState.protection) {
+    const err = new Error('保护状态文件已损坏，未覆盖原件；请先人工核实并恢复。');
+    safetyState.protectionWriteFailure = {
+      at: new Date().toISOString(),
+      message: '保护状态当前仅在内存中生效：' + err.message,
+      error: err.message
+    };
+    throw err;
+  }
+  try {
+    writeJson(protectionFile, [...holds.values()]);
+    safetyState.protectionWriteFailure = null;
+  } catch (e) {
+    const msg = String(e && e.message || e);
+    safetyState.protectionWriteFailure = {
+      at: new Date().toISOString(),
+      message: '保护状态写入失败，当前已全局暂停新启动；请检查磁盘权限与空间后重试。',
+      error: msg
+    };
+    console.error('保护状态仅在本次运行有效，保存失败', msg);
+    throw e;
+  }
+}
+function getHold(profile) {
+  const hold = holds.get(profile.id);
+  return hold && hold.origin === siteOrigin(profile) ? hold : null;
+}
+function holdLabel(hold) {
+  return '保护暂停 · ' + protection.reasons[hold.kind] + (hold.batch && hold.kind !== 'batch' ? '（整批暂停）' : '');
+}
+const isAccountOnlyHold = kind => kind === 'review' || kind === 'swap';
+function pauseRestricted(profile, kind, sourceChild) {
+  if (!Object.hasOwn(protection.reasons, kind) || kind === 'batch') return;
+  const origin = siteOrigin(profile);
+  if (!origin) return;
+  const now = Date.now();
+  for (const [id, event] of recentRestrictions) {
+    if (now - event.at > restrictionWindow) recentRestrictions.delete(id);
+  }
+  const accountOnly = isAccountOnlyHold(kind);
+  if (!accountOnly) recentRestrictions.set(profile.id, { origin, at: now });
+  const sameSite = [...recentRestrictions].filter(([, event]) => event.origin === origin);
+  const batch = !accountOnly && sameSite.length >= 2;
+  const affected = new Set([profile.id]);
+  if (batch) {
+    for (const [id] of sameSite) if (holds.get(id)?.origin === origin) affected.add(id);
+    for (const [id, child] of running) if (child.runner.origin === origin) affected.add(id);
+    for (const [id, job] of scheduled) if (job.origin === origin) affected.add(id);
+  }
+  for (const id of affected) {
+    const previous = holds.get(id);
+    const type = id === profile.id ? kind : previous?.origin === origin ? previous.kind : 'batch';
+    const hold = { id, origin, at: now, kind: type, batch };
+    holds.set(id, hold);
+    const child = running.get(id);
+    const job = scheduled.get(id);
+    const phase = holdLabel(hold);
+    if (job) {
+      clearTimeout(job.timer);
+      scheduled.delete(id);
+      job.report(phase);
+    }
+    if (child) {
+      child.runner.phase = phase;
+      child.report(phase);
+      if (child !== sourceChild && !child.stopping) stopChild(child).catch(e => console.error('保护停止失败', e.message));
+    }
+  }
+  try { persistProtectionSnapshot(); }
+  catch {}
+}
+function clearProtection(profile, at) {
+  const hold = getHold(profile);
+  if (!hold || hold.at !== at) throw new Error('保护状态已变化，请刷新后重试。');
+  if (running.has(profile.id) || scheduled.has(profile.id)) throw new Error('正在释放账号资源，请稍后重试。');
+  if (safetyState.protection) throw new Error('保护状态文件已损坏，请先人工核实并恢复 protection.json 后再解除单个保护。');
+  const nextHolds = [...holds.values()].filter(item => item.id !== profile.id);
+  try {
+    writeJson(protectionFile, nextHolds);
+    safetyState.protectionWriteFailure = null;
+  } catch (e) {
+    safetyState.protectionWriteFailure = {
+      at: new Date().toISOString(),
+      message: '保护状态写入失败，未解除保护；请检查磁盘权限与空间后重试。',
+      error: String(e && e.message || e)
+    };
+    throw e;
+  }
+  holds.delete(profile.id);
+  const runner = runnerStates.get(profile.id);
+  if (runner) runner.phase = '保护已解除，未启动';
+}
+function checkRestriction(profile, status, data) {
+  if (!getHold(profile)) {
+    const kind = protection.classify(status, data);
+    if (kind === 'verification') return { status: '需要人工验证', message: '请在教务页面完成人工验证，再查询一次。' };
+    if (kind && kind !== 'session') pauseRestricted(profile, kind);
+    if (kind === 'session') return { status: '需要登录', message: '登录会话已失效，请重新登录。' };
+  }
+  const hold = getHold(profile);
+  return hold ? { status: '保护暂停', message: holdLabel(hold) } : null;
+}
+function runtimeInfo(profile, memo) {
+  const m = isMemoObj(memo) ? memo : null;
+  const id = profile.id;
+  const runner = runnerStates.get(id);
+  const queued = scheduled.get(id);
+  const current = runner && runner.key === precheckInputKey(profile, m);
+  const active = running.has(id);
+  const hold = getHold(profile);
+  const runnerVerifying = !!(active && runner?.verifying);
+  const inspectorVerifying = !!(inspectors.get(id)?.verifying);
+  const verifying = !hold && (runnerVerifying || inspectorVerifying);
+  // 只有“检查窗口自己在自动过滑块”时才显示自动处理文案；运行引擎等待人工验证时不能被贴上自动文案。
+  const sliderAuto = !hold && inspectorVerifying && !runnerVerifying && !!inspectors.get(id)?.sliderAutoActive;
   return {
-    ...safeProfile,
-    loginUsername: hasUsableCredentials(profile) ? profile.loginUsername : '',
-    hasLoginPassword: hasUsableCredentials(profile) && Boolean(loginPassword),
-    running: running.has(profile.id),
-    scheduled: scheduled.has(profile.id),
-    hasSession: hasUsableSession(profile),
-    hasQueryTemplate,
-    templateState: templateState.status,
-    templateCapturedAt: hasQueryTemplate ? (template.capturedAt || fs.statSync(templateFile).mtime.toISOString()) : '',
-    selectionStatus: selectionStatus(profile.id),
-    precheckStatus: (profile.precheck && profile.precheck.status) || '待校验',
-    precheckMessage: friendlyPrecheckMessage(profile.precheck && profile.precheck.message),
-    precheckCheckedAt: (profile.precheck && profile.precheck.checkedAt) || '',
-    routeRefreshHint: routeRefreshHint(profile),
-    readiness: readinessLabel(profile),
-    readinessDetails: readinessDetails(profile),
-    templateCapture: profile.templateCapture || null,
-    loginCheck: profile.loginCheck || { status: '未检测', message: '', checkedAt: '' },
-    recentHistory: (Array.isArray(profile.history) ? profile.history : []).slice(0, 4),
-    routeDiscovery: normalizedRouteDiscovery(profile)
+    id, running: active, scheduled: !!queued,
+    sessionCheck: autoSchedule.enabled && !active && sessionChecks.get(id)?.entry === entryKey(profile)
+      ? { status: sessionChecks.get(id).status, time: sessionChecks.get(id).time } : null,
+    protectedAt: hold ? hold.at : null,
+    verifying,
+    verifyingAuto: sliderAuto,
+    configHash: getCachedRuntimeConfigHash(profile, m),
+    phase: hold ? holdLabel(hold) : verifying ? (sliderAuto ? '正在自动处理滑块验证…' : '等待人工验证 · 完成后如未恢复请点查询') : active && !current ? '正在运行旧目标' : queued ? '等待启动' : current ? runner.phase : '未运行',
+    effectiveDryRun: queued ? queued.dryRun : (active && runner ? runner.dryRun : undefined),
+    selectionStatus: current && runner.selection || (active && current && runner.phase === '轮询中' ? '查询中' : '未确认'),
+    lastUpdatedAt: runner && runner.lastUpdatedAt || null,
+    lastLatencyMs: runner && runner.lastLatencyMs !== undefined ? runner.lastLatencyMs : null,
+    lastError: runner && runner.lastError || '',
+    pendingCount: runner && Number(runner.pendingCount || 0) || 0,
+    stopFailed: Boolean(runner && runner.stopFailed),
+    targetSummary: [String(profile.jxb || ''), String(profile.jxb2 || '')].filter(Boolean).join(' / ')
   };
 }
-function readinessReport() {
-  return listProfiles().map(profile => ({
-    id: profile.id,
-    name: profile.name,
-    readiness: readinessLabel(profile),
-    canStart: isProfileReady(profile),
-    loginStatus: (profile.loginCheck && profile.loginCheck.status) || '未检测',
-    precheckStatus: (profile.precheck && profile.precheck.status) || '待校验',
-    precheckCheckedAt: (profile.precheck && profile.precheck.checkedAt) || '',
-    details: readinessDetails(profile)
-  }));
-}
+
+/* ---------------------------- HTTP 工具与托管日志 ---------------------------- */
 function send(res, code, data) {
-  res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8' }); res.end(JSON.stringify(data));
+  res.writeHead(code, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+    'Referrer-Policy': 'no-referrer'
+  });
+  res.end(JSON.stringify(data));
 }
 function body(req) {
   return new Promise((resolve, reject) => {
     const MAX_BODY_BYTES = 1024 * 1024;
-    let raw = '';
+    const chunks = [];
     let size = 0;
     let settled = false;
     const finish = (fn, value) => { if (settled) return; settled = true; fn(value); };
     req.on('data', chunk => {
-      size += chunk.length;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
+      size += buf.length;
       if (size > MAX_BODY_BYTES) {
         const error = new Error('请求体过大。');
         error.statusCode = 413;
@@ -486,20 +898,60 @@ function body(req) {
         try { req.resume(); } catch {}
         return;
       }
-      raw += chunk;
+      chunks.push(buf);
     });
     req.on('end', () => {
       if (settled) return;
-      try { finish(resolve, raw ? JSON.parse(raw) : {}); }
-      catch (error) { finish(reject, error); }
+      try {
+        const raw = chunks.length ? Buffer.concat(chunks).toString('utf8') : '';
+        const parsed = raw ? JSON.parse(raw) : {};
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          const error = new Error('请求体必须为 JSON 对象。');
+          error.statusCode = 400;
+          return finish(reject, error);
+        }
+        finish(resolve, parsed);
+      } catch (error) {
+        error.statusCode = 400;
+        finish(reject, error);
+      }
     });
     req.on('aborted', () => finish(reject, new Error('请求已中止。')));
     req.on('error', error => finish(reject, error));
   });
 }
+const LOG_TAIL_READ_BYTES = 64 * 1024;
+// 控制台为单写入者（worker 经 IPC 发回主进程）；每 32 次追加校准一次真实磁盘大小防外部追加绕过上限。
+const logFileSizes = new Map();
+let logAppendSeq = 0;
 function logs(id) {
   const file = path.join(runtimeDir(id), 'grab.log');
-  try { return fs.readFileSync(file, 'utf8').slice(-18000); } catch { return ''; }
+  try {
+    if (typeof fs.openSync === 'function' && typeof fs.fstatSync === 'function' && typeof fs.readSync === 'function') {
+      const fd = fs.openSync(file, 'r');
+      try {
+        const size = fs.fstatSync(fd).size;
+        if (size <= 0) return '';
+        const readLen = Math.min(size, LOG_TAIL_READ_BYTES);
+        const startPos = size - readLen;
+        const buf = Buffer.allocUnsafe(readLen);
+        let offset = 0;
+        while (offset < readLen) {
+          const n = fs.readSync(fd, buf, offset, readLen - offset, startPos + offset);
+          if (n <= 0) break;
+          offset += n;
+        }
+        let begin = 0;
+        if (startPos > 0) {
+          while (begin < offset && (buf[begin] & 0xc0) === 0x80) begin++;
+        }
+        return buf.subarray(begin, offset).toString('utf8').slice(-18000);
+      } finally {
+        fs.closeSync(fd);
+      }
+    }
+    return fs.readFileSync(file, 'utf8').slice(-18000);
+  } catch { return ''; }
 }
 function utf8Tail(text, maxBytes) {
   const buffer = Buffer.from(String(text || ''), 'utf8');
@@ -509,914 +961,51 @@ function utf8Tail(text, maxBytes) {
   return buffer.subarray(start).toString('utf8');
 }
 function appendManagedLog(file, chunk) {
-  const text = String(chunk).replace(/[[0-?]*[ -/]*[@-~]/g, '');
+  const text = String(chunk).replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '');
+  const chunkBytes = Buffer.byteLength(text, 'utf8');
   try {
-    const previousSize = fs.existsSync(file) ? fs.statSync(file).size : 0;
-    if (previousSize + Buffer.byteLength(text, 'utf8') <= MAX_MANAGED_LOG_BYTES) {
+    let previousSize = ((++logAppendSeq & 31) === 0) ? undefined : logFileSizes.get(file);
+    if (previousSize === undefined) {
+      previousSize = fs.existsSync(file) ? fs.statSync(file).size : 0;
+    }
+    if (previousSize + chunkBytes <= MAX_MANAGED_LOG_BYTES) {
       fs.appendFileSync(file, text, 'utf8');
+      logFileSizes.set(file, previousSize + chunkBytes);
+      return;
+    }
+    const diskSize = fs.existsSync(file) ? fs.statSync(file).size : 0;
+    if (diskSize + chunkBytes <= MAX_MANAGED_LOG_BYTES) {
+      fs.appendFileSync(file, text, 'utf8');
+      logFileSizes.set(file, diskSize + chunkBytes);
       return;
     }
     const marker = '[日志已自动保留最近内容，避免持续运行占用磁盘空间]\n';
-    const tail = fs.existsSync(file) ? utf8Tail(fs.readFileSync(file, 'utf8'), Math.floor(MAX_MANAGED_LOG_BYTES / 2)) : '';
+    const tail = diskSize > 0 ? utf8Tail(fs.readFileSync(file, 'utf8'), Math.floor(MAX_MANAGED_LOG_BYTES / 2)) : '';
     const next = marker + tail + utf8Tail(text, Math.floor(MAX_MANAGED_LOG_BYTES / 2));
-    fs.writeFileSync(file, utf8Tail(next, MAX_MANAGED_LOG_BYTES), 'utf8');
+    const finalText = utf8Tail(next, MAX_MANAGED_LOG_BYTES);
+    fs.writeFileSync(file, finalText, 'utf8');
+    logFileSizes.set(file, Buffer.byteLength(finalText, 'utf8'));
+  } catch {
+    logFileSizes.delete(file);
+  }
+}
+function logSliderEvent(id, message) {
+  try {
+    const d = new Date();
+    const pad = n => String(n).padStart(2, '0');
+    const stamp = d.getFullYear() + '/' + pad(d.getMonth() + 1) + '/' + pad(d.getDate()) + ' ' +
+      pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds());
+    appendManagedLog(path.join(runtimeDir(id), 'grab.log'), '[' + stamp + '] [滑块] ' + String(message || '') + '\n');
   } catch {}
 }
-function normalizeTeachingClass(value) {
-  return String(value || '').trim().toUpperCase().replace(/\s+/g, '');
-}
-function matchesTeachingClass(course, target) {
-  const expected = normalizeTeachingClass(target);
-  const candidates = [course.jxb_id, course.jxb, course.jxbmc]
-    .map(normalizeTeachingClass);
-  if (candidates.includes(expected)) return true;
-  const compact = expected.replace(/^\([^)]*\)-?/, '');
-  const pieces = compact.match(/^([^-]+)-([^-]+)$/);
-  if (!pieces) return false;
-  const courseCode = pieces[1];
-  const classCode = pieces[2];
-  const actualCourse = normalizeTeachingClass(course.kch || course.kch_id);
-  const classFields = [course.jxb_id, course.jxb, course.jxbmc].map(normalizeTeachingClass);
-  return actualCourse === courseCode && classFields.some(value =>
-    value === classCode || value.endsWith('-' + classCode)
-  );
-}
-function matchesProfileCourse(course, profile) {
-  const splitValues = value => String(value || '').split(/[,;\uFF0C\r\n]+/).map(item => item.trim()).filter(Boolean);
-  const grades = splitValues(profile.njdm_id);
-  const courseGrade = String(course.njdm_id || '').trim();
-  if (grades.length && courseGrade && !grades.includes(courseGrade)) return false;
-  const teachingClasses = splitValues(profile.jxb);
-  if (!teachingClasses.some(target => matchesTeachingClass(course, target))) return false;
-  const keywords = splitValues(profile.kw);
-  if (!keywords.length) return true;
-  return keywords.some(keyword => String(course.kcmc || '').includes(keyword) || String(course.jxbmc || '').includes(keyword));
-}
-function matchedTeachingClass(course, profile) {
-  const targets = String(profile.jxb || '').split(/[,;\uFF0C\r\n]+/).map(item => item.trim()).filter(Boolean);
-  return targets.find(target => matchesTeachingClass(course, target)) || '';
-}
-function teachingClassMatchEvidence(course, target) {
-  const expected = normalizeTeachingClass(target);
-  const fields = [
-    ['jxb_id', course.jxb_id], ['jxb', course.jxb], ['jxbmc', course.jxbmc]
-  ];
-  const exact = fields.find(([, value]) => normalizeTeachingClass(value) === expected);
-  if (exact) return '返回字段 ' + exact[0] + ' 与目标教学班 ID 完全一致（值：' + String(exact[1]) + '）';
-  const compact = expected.replace(/^\([^)]*\)-?/, '');
-  const parts = compact.match(/^([^-]+)-([^-]+)$/);
-  if (!parts) return '返回字段与目标教学班匹配';
-  const courseCode = parts[1];
-  const classSuffix = parts[2];
-  const classField = [['jxb_id', course.jxb_id], ['jxb', course.jxb], ['jxbmc', course.jxbmc]].find(([, value]) => {
-    const normalized = normalizeTeachingClass(value);
-    return normalized === classSuffix || normalized.endsWith('-' + classSuffix);
-  });
-  return '课程代码=' + courseCode + ' + 班号后缀=' + classSuffix + (classField ? '（返回字段 ' + classField[0] + '=' + String(classField[1]) + '）' : '');
-}
-function precheckMatchResult(profile, hit) {
-  const target = matchedTeachingClass(hit, profile);
-  const fields = [hit.jxb_id, hit.jxb, hit.jxbmc].filter(value => String(value || '').trim());
-  const details = [
-    '精确匹配成功',
-    '目标教学班 ID: ' + target,
-    '匹配依据: ' + teachingClassMatchEvidence(hit, target),
-    '课程: [' + (hit.kch || hit.kch_id || '') + '] ' + (hit.kcmc || '已匹配课程')
-  ];
-  if (fields.length) details.push('学校返回教学班字段: ' + fields.join(' / '));
-  if (String(profile.kw || '').trim()) details.push('关键词确认: ' + String(profile.kw).trim());
-  if (String(profile.njdm_id || '').trim() && String(hit.njdm_id || '').trim()) details.push('年级确认: ' + String(hit.njdm_id).trim());
-  return { status: '匹配成功', message: details.join(' | ') };
-}
-async function precheck(profile) {
-  const jxb = String(profile.jxb || '').trim();
-  const targetIssue = teachingClassIssue(profile);
-  if (targetIssue) return { status: '教学班 ID 有误', message: targetIssue };
-  const dir = runtimeDir(profile);
-  const stateFile = path.join(dir, 'state.json');
-  const templates = hasCapturedTemplate(profile) ? readJson(path.join(dir, 'templates.json'), null) : null;
-  if (!hasUsableSession(profile)) {
-    return { status: '需要登录', message: '请先启动该账号并在弹出的正方页面完成登录。' };
-  }
-  if (!templates || !templates.query) {
-    const login = await checkLogin(profile);
-    if (login.status === '登录有效') {
-      return {
-        status: '待开放',
-        message: login.selectionAvailable === false
-          ? '登录会话有效；当前选课入口暂未开放，开放后进入选课页查询一次即可完成初始化。'
-          : '登录会话有效，但尚未记录课程查询参数；请在选课页查询一次后再校验。',
-        selectionAvailable: login.selectionAvailable !== false
-      };
-    }
-    if (login.status === '检查失败') return { status: '校验失败', message: login.message };
-    return { status: '需要登录', message: login.message || '登录会话无效，请重新登录。' };
-  }
-  let context;
-  try {
-    context = await playwright.request.newContext({
-      storageState: stateFile,
-      extraHTTPHeaders: {
-        Accept: 'application/json, text/javascript, */*; q=0.01',
-        'X-Requested-With': 'XMLHttpRequest',
-        Origin: profile.base,
-        Referer: profile.base + profile.indexPath + '?gnmkdm=' + profile.gnmkdm
-      }
-    });
-    const pageSize = Number(requestParams.QUERY_PAGE_SIZE) || 50;
-    const maxPages = 10;
-    const kklxdm = resolveKklxdm(profile);
-    let total = 0;
-    let previousSignature = '';
-    for (let page = 1; page <= maxPages; page++) {
-      const response = await context.post(profile.base + '/xsxk/zzxkyzb_cxZzxkYzbPartDisplay.html', {
-        form: requestParams.flatten(requestParams.buildQueryParams(templates, kklxdm, page))
-      });
-      const text = await response.text();
-      if (!response.ok()) {
-        const status = response.status();
-        if ([401, 403, 901].includes(status)) return { status: '需要登录', message: '登录会话无效（HTTP ' + status + '），请启动该账号重新登录。' };
-        return await classifyUnavailableSelection(profile, '教务系统返回 HTTP ' + status + '。');
-      }
-      const trimmed = String(text || '').trim();
-      if (trimmed.charAt(0) === '<') {
-        if (looksLikeLoginPage(text, response.url())) return { status: '需要登录', message: '登录会话已过期，请重新登录。' };
-        return await classifyUnavailableSelection(profile, '教务系统返回的不是课程数据；请在选课页查询一次后再校验。');
-      }
-      if (!trimmed) {
-        if (page > 1) break;
-        const pageResponse = await context.get(profile.base + profile.indexPath + '?gnmkdm=' + profile.gnmkdm, { timeout: 20000 });
-        const pageText = await pageResponse.text();
-        const looksLikeLogin = looksLikeLoginPage(pageText, pageResponse.url());
-        const selectionAvailable = pageResponse.ok() && pageResponse.url().includes('/xsxk/') && !looksLikeLogin;
-        if (!selectionAvailable) return await classifyUnavailableSelection(profile, '课程查询没有返回数据，请稍后重新校验。');
-        return { status: '待开放', message: '教务系统暂未返回课程数据，可能尚未开放。请在选课页点一次查询后再校验。' };
-      }
-      let data;
-      try { data = JSON.parse(trimmed); }
-      catch { return await classifyUnavailableSelection(profile, '教务系统返回的不是课程数据；请在选课页查询一次后再校验。'); }
-      let courses;
-      if (Array.isArray(data)) courses = data;
-      else if (data && typeof data === 'object' && Object.prototype.hasOwnProperty.call(data, 'tmpList')) {
-        courses = Array.isArray(data.tmpList) ? data.tmpList : (data.tmpList == null ? [] : null);
-      } else courses = null;
-      if (!Array.isArray(courses)) {
-        return await classifyUnavailableSelection(profile, '教务系统返回的数据结构无法识别；请在选课页查询一次后再校验。');
-      }
-      const signature = courses.length + '|' +
-        String(courses[0] && (courses[0].jxb_id || courses[0].kch || '')) + '|' +
-        String(courses[courses.length - 1] && (courses[courses.length - 1].jxb_id || courses[courses.length - 1].kch || ''));
-      if (page > 1 && signature === previousSignature) break;
-      previousSignature = signature;
-      const hit = courses.find(course => matchesProfileCourse(course, profile));
-      if (hit) return precheckMatchResult(profile, hit);
-      total += courses.length;
-      if (courses.length < pageSize) break;
-    }
-    if (!total) return { status: '待开放', message: '当前课程列表为空，可能尚未开放预选查询。' };
-    return { status: '未匹配', message: '已查询课程列表，但未找到该教学班 ID。' };
-  } catch (error) {
-    return { status: '校验失败', message: '校验时出现系统异常，请重新登录并在选课页面点一次查询后再校验。' };
-  } finally {
-    if (context) await context.dispose();
-  }
-}
-async function checkLogin(profile) {
-  const stateFile = path.join(runtimeDir(profile), 'state.json');
-  if (!hasUsableSession(profile)) return { status: '需要登录', message: '当前选课地址没有该账户的登录会话。' };
-  let context;
-  try {
-    context = await playwright.request.newContext({ storageState: stateFile, extraHTTPHeaders: { Accept: 'text/html,application/xhtml+xml' } });
-    const response = await context.get(profile.base + profile.indexPath + '?gnmkdm=' + profile.gnmkdm, { timeout: 20000 });
-    const text = await response.text();
-    if ([401, 403, 901].includes(response.status())) return { status: '需要登录', message: '登录会话已失效（HTTP ' + response.status() + '）。' };
-    const looksLikeLogin = looksLikeLoginPage(text, response.url());
-    if (looksLikeLogin) return { status: '需要登录', message: '登录会话已失效，请重新登录。' };
-    const looksLikeJson = looksLikeJsonText(text);
-    const looksLikeSelectionPage = response.ok() && response.url().includes('/xsxk/') && !looksLikeLogin && !looksLikeJson;
-    if (looksLikeSelectionPage) return { status: '登录有效', message: '已能访问选课页面。', selectionAvailable: true };
-    if (response.ok() && sameOrigin(response.url(), profile.base) && !looksLikeJson && looksLikeAuthenticatedPortal(text)) {
-      return { status: '登录有效', message: '登录会话有效；选课入口暂未开放。', selectionAvailable: false };
-    }
-    const portalResponse = await context.get(profile.base, { timeout: 20000 });
-    const portalText = await portalResponse.text();
-    const portalLooksJson = looksLikeJsonText(portalText);
-    if ([401, 403, 901].includes(portalResponse.status()) || looksLikeLoginPage(portalText, portalResponse.url())) {
-      return { status: '需要登录', message: '登录会话已失效，请重新登录。' };
-    }
-    if (portalResponse.ok() && sameOrigin(portalResponse.url(), profile.base) && !portalLooksJson && looksLikeAuthenticatedPortal(portalText)) {
-      return { status: '登录有效', message: '登录会话有效；选课入口暂未开放。', selectionAvailable: false };
-    }
-    return { status: '检查失败', message: '教务系统暂未返回可验证页面，请稍后重试。' };
-  } catch {
-    return { status: '检查失败', message: '暂时无法连接教务系统，请稍后重试。' };
-  } finally {
-    if (context) await context.dispose();
-  }
-}
-async function checkAllLoginProfiles() {
-  const all = listProfiles();
-  const summary = { checked: 0, valid: 0, loginRequired: 0, failed: 0 };
-  for (const profile of all) {
-    const expectedEntry = entryKey(profile);
-    const result = await checkLogin(profile);
-    const applied = await mutateProfiles(profiles => {
-      const target = profiles.find(item => item.id === profile.id);
-      if (!target || entryKey(target) !== expectedEntry) return false;
-      target.loginCheck = { ...result, checkedAt: new Date().toISOString() };
-      if (result.status === '登录有效' && result.selectionAvailable === false && !hasCapturedTemplate(target)) {
-        target.templateCapture = {
-          ...(target.templateCapture || {}),
-          status: '等待选课开放',
-          message: '登录会话已保存；当前选课入口尚未开放，开放后进入选课页查询一次即可。',
-          updatedAt: new Date().toISOString()
-        };
-      }
-      appendProfileHistory(target, '登录检查', result.status, result.message);
-      return true;
-    });
-    if (applied) {
-      summary.checked++;
-      if (result.status === '登录有效') summary.valid++;
-      else if (result.status === '需要登录') summary.loginRequired++;
-      else summary.failed++;
-    }
-    if (hasUsableSession(profile)) await new Promise(resolve => setTimeout(resolve, 250));
-  }
-  return summary;
-}
-async function precheckAllProfiles() {
-  const all = listProfiles();
-  const summary = { checked: 0, matched: 0, pending: 0, loginRequired: 0, failed: 0, skipped: 0 };
-  for (const profile of all) {
-    if (!hasCourseTarget(profile)) { summary.skipped++; continue; }
-    const expectedInput = precheckInputKey(profile);
-    const result = await precheck(profile);
-    const applied = await mutateProfiles(profiles => {
-      const target = profiles.find(item => item.id === profile.id);
-      if (!target || precheckInputKey(target) !== expectedInput) return false;
-      target.precheck = { ...result, checkedAt: new Date().toISOString() };
-      recordPrecheckLoginState(target, result);
-      appendProfileHistory(target, '预选校验', result.status, result.message);
-      return true;
-    });
-    if (applied) {
-      summary.checked++;
-      if (result.status === '匹配成功') summary.matched++;
-      else if (result.status === '待开放') summary.pending++;
-      else if (result.status === '需要登录') summary.loginRequired++;
-      else summary.failed++;
-    } else {
-      summary.skipped++;
-    }
-    await new Promise(resolve => setTimeout(resolve, 400));
-  }
-  return summary;
-}
-async function setAllDryRun(enabled) {
-  const value = Boolean(enabled);
-  return await mutateProfiles(profiles => {
-    let updated = 0;
-    for (const profile of profiles) {
-      if (Boolean(profile.dryRun) !== value) updated++;
-      profile.dryRun = value;
-    }
-    return { updated, dryRun: value };
-  });
-}
-async function closeInspection(id, options = {}) {
-  const entry = inspectors.get(id);
-  inspectors.delete(id);
-  if (entry) {
-    if (entry.routeWaitTimer) { clearTimeout(entry.routeWaitTimer); entry.routeWaitTimer = null; }
-    if (entry.discoveryTimer) { clearTimeout(entry.discoveryTimer); entry.discoveryTimer = null; }
-    try { await entry.browser.close(); } catch {}
-    if (options.markRouteStopped && entry.isRouteDiscovery) {
-      await mutateProfiles(profiles => {
-        const saved = profiles.find(item => item.id === id);
-        if (!saved || !saved.routeDiscovery || saved.routeDiscovery.verifiedAt) return false;
-        saved.routeDiscovery = { ...saved.routeDiscovery, status: '识别已停止', message: '浏览器已关闭，尚未记录到选课查询；请重新识别后在选课页点一次查询。', updatedAt: new Date().toISOString() };
-        return true;
-      }).catch(() => {});
-    }
-  }
-}
-function updateTemplateCapture(profileId, value) {
-  return mutateProfiles(profiles => {
-    const profile = profiles.find(item => item.id === profileId);
-    if (!profile) return false;
-    if (profile.templateCapture && profile.templateCapture.status === '已记录' && value.status !== '已记录') return false;
-    profile.templateCapture = { ...(profile.templateCapture || {}), ...value, updatedAt: new Date().toISOString() };
-    if (value.status === '已记录') {
-      profile.templateEntry = entryKey(profile);
-      profile.sessionOrigin = siteOrigin(profile);
-      delete profile.precheck;
-      if (profile.routeDiscovery && !profile.routeDiscovery.verifiedAt) delete profile.routeDiscovery;
-    }
-    return true;
-  }).catch(() => false);
-}
-function updateLoginCheck(profileId, value, expectedEntry) {
-  return mutateProfiles(profiles => {
-    const profile = profiles.find(item => item.id === profileId);
-    if (!profile) return false;
-    if (expectedEntry !== undefined && entryKey(profile) !== expectedEntry) return false;
-    profile.loginCheck = { ...(profile.loginCheck || {}), ...value, checkedAt: new Date().toISOString() };
-    if (value.status === '登录有效') profile.sessionOrigin = siteOrigin(profile);
-    if (value.status === '登录有效' && value.selectionAvailable === false && !hasCapturedTemplate(profile)) {
-      profile.templateCapture = {
-        ...(profile.templateCapture || {}),
-        status: '等待选课开放',
-        message: '登录会话已保存；当前选课入口尚未开放，开放后进入选课页查询一次即可。',
-        updatedAt: new Date().toISOString()
-      };
-    }
-    return true;
-  }).catch(() => false);
-}
-async function pageHasLoginForm(page) {
-  for (const frame of page.frames()) {
-    if (looksLikeLoginPage('', frame.url())) return true;
-    try {
-      const found = await frame.evaluate(() => [...document.querySelectorAll('input[type="password"]')].some(element => element.isConnected && !element.disabled && String(element.type || '').toLowerCase() !== 'hidden'));
-      if (found) return true;
-    } catch {}
-  }
-  return false;
-}
-function persistAuthenticatedInspectorSession(entry, profile, context, stateFile, selectionAvailable) {
-  if (entry.sessionPersistPromise) return entry.sessionPersistPromise;
-  let promise;
-  promise = (async () => {
-    const page = entry.page;
-    if (!page || page.isClosed()) return false;
-    const currentUrl = page.url();
-    if (!/^https?:/i.test(currentUrl) || !sameOrigin(currentUrl, profile.base)) return false;
-    if (await pageHasLoginForm(page)) {
-      entry.loginFormSeen = true;
-      return false;
-    }
-    const hadLoginStep = entry.loginFormSeen || Boolean(entry.lastLoginFill && entry.lastLoginFill.formDetected) || hasUsableSession(profile);
-    if (!hadLoginStep || looksLikeLoginPage('', currentUrl)) return false;
-    const available = typeof selectionAvailable === 'boolean' ? selectionAvailable : /\/xsxk\//.test(currentUrl);
-    const tempState = tempStatePath(stateFile, 'persist');
-    let stateSaved = false;
-    try { await context.storageState({ path: tempState }); stateSaved = true; } catch {}
-    try {
-      if (!stateSaved) return false;
-      const applied = await mutateProfiles(profiles => {
-        const target = profiles.find(item => item.id === profile.id);
-        if (!target || inspectors.get(profile.id) !== entry || entryKey(target) !== entryKey(profile)) return false;
-        try { replaceFileSync(tempState, stateFile); } catch { return false; }
-        const now = new Date().toISOString();
-        target.loginCheck = {
-          status: '登录有效',
-          message: available ? '登录会话已保存，并已进入选课页面。' : '登录会话已保存；选课入口暂未开放。',
-          selectionAvailable: available,
-          checkedAt: now
-        };
-        target.sessionOrigin = siteOrigin(target);
-        if (available === false && !hasCapturedTemplate(target)) {
-          target.templateCapture = {
-            ...(target.templateCapture || {}),
-            status: '等待选课开放',
-            message: '登录会话已保存；当前选课入口尚未开放，开放后进入选课页查询一次即可。',
-            updatedAt: now
-          };
-        }
-        return true;
-      });
-      if (applied) {
-        profile.sessionOrigin = siteOrigin(profile);
-        entry.loginSessionCaptured = true;
-      }
-      return applied;
-    } finally {
-      try { fs.rmSync(tempState, { force: true }); } catch {}
-    }
-  })().finally(() => {
-    if (entry.sessionPersistPromise === promise) entry.sessionPersistPromise = null;
-  });
-  entry.sessionPersistPromise = promise;
-  return promise;
-}
-async function attemptAutomaticQuery(entry, profile, page) {
-  if (entry.autoQueryAttempted || hasCapturedTemplate(profile)) return;
-  entry.autoQueryAttempted = true;
-  updateTemplateCapture(profile.id, { status: '正在尝试自动查询' });
-  try {
-    await page.waitForLoadState('domcontentloaded', { timeout: 15000 }).catch(() => {});
-    await page.waitForTimeout(1200);
-    const clicked = await page.evaluate(() => {
-      const candidates = [...document.querySelectorAll('button,input[type="button"],input[type="submit"],a,[role="button"]')];
-      const button = candidates.find(element => {
-        const text = String(element.innerText || element.value || element.getAttribute('aria-label') || '').replace(/\s+/g, '');
-        return /^(查询|查询课程|查找)$/.test(text) && !element.disabled && element.getClientRects().length > 0;
-      });
-      if (!button) return false;
-      button.click();
-      return true;
-    });
-    if (!clicked) {
-      updateTemplateCapture(profile.id, { status: '需要手动查询', message: '没有找到可点击的“查询”按钮，请在选课页面手动点一次查询。' });
-      return;
-    }
-    updateTemplateCapture(profile.id, { status: '已自动点击查询，等待记录' });
-    const timeout = setTimeout(() => {
-      try {
-        const current = listProfiles().find(item => item.id === profile.id);
-        if (current && !hasCapturedTemplate(current)) updateTemplateCapture(profile.id, { status: '需要手动查询', message: '自动查询没有记录到课程请求，请在选课页面手动点一次查询。' });
-      } catch {}
-    }, 8000);
-    timeout.unref();
-  } catch {
-    updateTemplateCapture(profile.id, { status: '需要手动查询', message: '自动查询未完成，请在选课页面手动点一次查询。' });
-  }
-}
-function emptyLoginFill() {
-  return { attempted: false, filled: false, submitted: false, formDetected: false, captchaDetected: false };
-}
-async function fillSavedLogin(page, profile, options = {}) {
-  const username = hasUsableCredentials(profile) ? String(profile.loginUsername || '').trim() : '';
-  const password = hasUsableCredentials(profile) ? String(profile.loginPassword || '') : '';
-  if (!username || !password) return emptyLoginFill();
-  const maxAttempts = Math.max(1, Math.min(180, Number(options.maxAttempts) || 16));
-  const autoSubmit = Boolean(options.autoSubmit);
-  const loginText = String.fromCharCode(0x767b, 0x5f55);
-  let formDetected = false;
-  for (let attempt = 0; attempt < maxAttempts; attempt++) {
-    let loginFrame = null;
-    for (const frame of page.frames()) {
-      if (!sameOrigin(frame.url(), profile.base)) continue;
-      try {
-        const result = await frame.evaluate(({ username, password }) => {
-          const visible = element => Boolean(element && !element.disabled && element.getClientRects().length);
-          const usable = element => Boolean(element && element.isConnected && !element.disabled && String(element.type || '').toLowerCase() !== 'hidden');
-          const pick = selectors => {
-            const candidates = selectors.flatMap(selector => [...document.querySelectorAll(selector)]);
-            return candidates.find(visible) || candidates.find(usable) || null;
-          };
-          const passwordInput = pick([
-            '#mm', '#password', '#pwd', '#passWord',
-            'input[autocomplete="current-password"]', 'input[type="password"]',
-            'input[name*="password" i]', 'input[name*="pwd" i]',
-            'input[id*="password" i]', 'input[id*="pwd" i]'
-          ]);
-          const passwordInputs = [...document.querySelectorAll('input[type="password"]')].filter(usable);
-          if (passwordInput && passwordInputs.length > 1) return { filled: false, formDetected: true };
-          const usernameInput = pick([
-            'input[name="yhm"]', 'input[name="username"]', 'input[name="userName"]',
-            'input[id="yhm"]', 'input[id="username"]', 'input[id="userName"]', 'input[id="account"]',
-            'input[autocomplete="username"]', 'input[name*="username" i]', 'input[id*="username" i]',
-            'input[name*="account" i]', 'input[id*="account" i]',
-            'input[placeholder*="用户名"]', 'input[placeholder*="账号"]', 'input[placeholder*="学号"]',
-            'input[type="text"]', 'input[type="tel"]', 'input:not([type]):not([disabled])'
-          ]) || [...document.querySelectorAll('input')].find(element => {
-            const type = String(element.type || '').toLowerCase();
-            const identity = String(element.name || '') + ' ' + String(element.id || '') + ' ' + String(element.placeholder || '');
-            return usable(element) && !['hidden', 'password', 'submit', 'button', 'checkbox', 'radio'].includes(type) && !/(验证码|yzm|captcha)/i.test(identity);
-          });
-          if (!passwordInput || !usernameInput) return { filled: false, formDetected: Boolean(passwordInput) };
-          const setValue = (input, value) => {
-            const descriptor = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
-            if (descriptor && descriptor.set) descriptor.set.call(input, value); else input.value = value;
-            input.dispatchEvent(new Event('input', { bubbles: true }));
-            input.dispatchEvent(new Event('change', { bubbles: true }));
-            input.dispatchEvent(new Event('blur', { bubbles: true }));
-          };
-          setValue(usernameInput, username);
-          setValue(passwordInput, password);
-          return { filled: true, formDetected: true };
-        }, { username, password });
-        formDetected = formDetected || result.formDetected;
-        if (result.filled) { loginFrame = frame; break; }
-      } catch {}
-    }
-    if (!loginFrame) {
-      // A valid session normally lands directly on /xsxk/ and has no login form.
-      // Do not make that common path wait through the full login-form timeout.
-      if (attempt > 0 && page.frames().some(frame => /\/xsxk\//.test(frame.url()))) break;
-      await page.waitForTimeout(420);
-      continue;
-    }
-    await page.waitForTimeout(520);
-    try {
-      const captchaDetected = await loginFrame.evaluate(() => {
-        const visible = element => Boolean(element && !element.disabled && element.getClientRects().length);
-        const selectors = [
-          '#yzm', 'input[name*="yzm"]', 'input[id*="yzm"]',
-          'input[placeholder*="验证码"]', 'input[name*="captcha" i]', 'input[id*="captcha" i]'
-        ];
-        return selectors.some(selector => visible(document.querySelector(selector)));
-      });
-      // Submitting without the CAPTCHA often reloads the page and clears the
-      // credentials, which makes a successful fill look like it never happened.
-      if (captchaDetected || !autoSubmit) {
-        return { attempted: true, filled: true, submitted: false, formDetected: true, captchaDetected };
-      }
-      const submitted = await loginFrame.evaluate(loginText => {
-        const visible = element => Boolean(element && !element.disabled && element.getClientRects().length);
-        const controls = [...document.querySelectorAll('button,input[type="submit"],input[type="button"],a[role="button"]')];
-        const submit = controls.find(element => {
-          const text = String(element.innerText || element.value || element.getAttribute('aria-label') || '').replace(/\s+/g, '');
-          return visible(element) && (text === loginText || /^login$/i.test(text));
-        });
-        if (submit) { submit.click(); return true; }
-        const form = document.querySelector('form');
-        if (form && typeof form.requestSubmit === 'function') { form.requestSubmit(); return true; }
-        return false;
-      }, loginText);
-      return { attempted: true, filled: true, submitted, formDetected: true, captchaDetected: false };
-    } catch {}
-    return { attempted: true, filled: true, submitted: false, formDetected: true, captchaDetected: false };
-  }
-  return { attempted: true, filled: false, submitted: false, formDetected, captchaDetected: false };
-}
-function beginSavedLoginFill(entry, page, profile, options = {}) {
-  if (entry.loginFillPromise) return entry.loginFillPromise;
-  let promise;
-  promise = fillSavedLogin(page, profile, options)
-    .then(result => {
-      entry.lastLoginFill = result;
-      if (result.formDetected) entry.loginFormSeen = true;
-      return result;
-    })
-    .finally(() => {
-      if (entry.loginFillPromise === promise) entry.loginFillPromise = null;
-    });
-  entry.loginFillPromise = promise;
-  return promise;
-}
-function friendlyPageOpenWarning(error) {
-  const message = String(error && error.message || error || '');
-  if (/TIMED_OUT|Timeout/i.test(message)) {
-    return '页面已打开，但连接教务系统超时。请确认校园网或 VPN 可用，在页面中刷新后再点击“启动”重试自动填充。';
-  }
-  if (/NAME_NOT_RESOLVED|ENOTFOUND/i.test(message)) {
-    return '页面已打开，但暂时无法解析教务系统地址。请检查网络连接后刷新页面，再点击“启动”重试。';
-  }
-  if (/CONNECTION_REFUSED|ECONNREFUSED/i.test(message)) {
-    return '页面已打开，但教务系统拒绝连接。请稍后刷新页面，再点击“启动”重试。';
-  }
-  return '页面已打开，但暂时无法连接教务系统。请检查网络后刷新页面，再点击“启动”重试。';
-}
-async function navigateWithSavedLogin(entry, profile, targetUrl) {
-  const page = entry.page;
-  const hasCredentials = hasUsableCredentials(profile) && Boolean(String(profile.loginUsername || '').trim() && String(profile.loginPassword || ''));
-  const navigation = await page.goto(targetUrl, { timeout: 45000, waitUntil: 'domcontentloaded' })
-    .then(() => ({ ok: true, warning: '' }))
-    .catch(error => ({ ok: false, warning: friendlyPageOpenWarning(error) }));
-  let loginFill = entry.lastLoginFill || emptyLoginFill();
-  if (hasCredentials && navigation.ok) {
-    loginFill = await beginSavedLoginFill(entry, page, profile, { maxAttempts: 36, autoSubmit: false });
-  } else if (hasCredentials) {
-    // A failed navigation should not block the dashboard for another minute.
-    // Keep a background watcher so a manual refresh can still be filled.
-    beginSavedLoginFill(entry, page, profile, { maxAttempts: 180, autoSubmit: false }).catch(() => {});
-  }
-  entry.navigationWarning = navigation.warning;
-  return { warning: navigation.warning, loginFill };
-}
-function loginFillResult(loginFill) {
-  return {
-    loginAutoFilled: loginFill.filled,
-    loginAutoSubmitted: loginFill.submitted,
-    loginCaptchaDetected: loginFill.captchaDetected,
-    loginHint: loginFill.formDetected && !loginFill.filled ? '\u8fd9\u4e2a\u6559\u52a1\u767b\u5f55\u9875\u672a\u8bc6\u522b\u5230\u5e10\u53f7\u8f93\u5165\u6846\uff0c\u8bf7\u624b\u52a8\u767b\u5f55\u3002' : ''
-  };
-}
-function prepareCapturedTemplates(profile, templates, query, overwriteCtx) {
-  const store = templates && typeof templates === 'object' ? templates : {};
-  if (store.query && String(store.query.kklxdm || '') !== String(query.kklxdm || '')) {
-    delete store.ctx;
-    delete store.submit;
-    delete store.xkkz;
-  }
-  store.query = { ...query };
-  if (query.bh_id && (overwriteCtx || !store.ctx)) store.ctx = { ...query };
-  store.capturedAt = new Date().toISOString();
-  return store;
-}
-async function openSelectionPageInternal(profile) {
-  const currentProfile = listProfiles().find(item => item.id === profile.id);
-  if (!currentProfile || entryKey(currentProfile) !== entryKey(profile)) throw new Error('选课地址已变更，请重新点击“启动”。');
-  const existing = inspectors.get(profile.id);
-  if (existing) {
-    if (existing.page && !existing.page.isClosed()) {
-      try { await existing.page.bringToFront(); } catch {}
-      if (!/^https?:/i.test(existing.page.url())) {
-        const reopened = await navigateWithSavedLogin(existing, profile, profile.base + profile.indexPath + '?gnmkdm=' + profile.gnmkdm + '&layout=default');
-        return { opened: true, alreadyOpen: true, warning: reopened.warning, ...loginFillResult(reopened.loginFill) };
-      }
-      const loginFill = await beginSavedLoginFill(existing, existing.page, profile, { maxAttempts: 36, autoSubmit: false });
-      const warning = existing.navigationWarning || '';
-      existing.navigationWarning = '';
-      return { opened: true, alreadyOpen: true, warning, ...loginFillResult(loginFill) };
-    }
-    await closeInspection(profile.id);
-  }
-  const stateFile = path.join(runtimeDir(profile), 'state.json');
-  fs.mkdirSync(runtimeDir(profile), { recursive: true });
-  const browser = await playwright.chromium.launch({ headless: process.env.DASHBOARD_TEST_HEADLESS === '1' });
-  const currentAfterLaunch = listProfiles().find(item => item.id === profile.id);
-  if (!currentAfterLaunch || entryKey(currentAfterLaunch) !== entryKey(profile)) {
-    try { await browser.close(); } catch {}
-    throw new Error('选课地址已变更，请重新点击“启动”。');
-  }
-  const entry = { browser, page: null, autoQueryAttempted: false, loginFillPromise: null, sessionPersistPromise: null, loginFormSeen: false, loginSessionCaptured: false, lastLoginFill: emptyLoginFill(), navigationWarning: '' };
-  inspectors.set(profile.id, entry);
-  browser.on('disconnected', () => {
-    if (inspectors.get(profile.id) === entry) inspectors.delete(profile.id);
-  });
-  try {
-    const context = await browser.newContext(hasUsableSession(profile) ? { storageState: stateFile } : {});
-    const page = await context.newPage();
-    entry.page = page;
-    page.on('domcontentloaded', () => {
-      if (inspectors.get(profile.id) !== entry) return;
-      beginSavedLoginFill(entry, page, profile, { maxAttempts: 24, autoSubmit: false }).catch(() => {});
-      const sessionTimer = setTimeout(() => persistAuthenticatedInspectorSession(entry, profile, context, stateFile).catch(() => {}), 900);
-      sessionTimer.unref();
-    });
-    let lastSessionSave = 0;
-    const persistLoginSession = () => {
-      if (Date.now() - lastSessionSave < 800) return;
-      lastSessionSave = Date.now();
-      persistAuthenticatedInspectorSession(entry, profile, context, stateFile, true).catch(() => {});
-    };
-    page.on('framenavigated', frame => {
-      if (frame === page.mainFrame() && sameOrigin(frame.url(), profile.base) && /\/xsxk\//.test(frame.url())) {
-        persistLoginSession();
-        if (!hasCapturedTemplate(profile)) setTimeout(() => attemptAutomaticQuery(entry, profile, page), 200).unref();
-      }
-    });
-    page.on('response', response => {
-      if (sameOrigin(response.url(), profile.base) && /\/xsxk\//.test(response.url()) && response.ok()) persistLoginSession();
-      else if (entry.loginFormSeen && response.ok() && sameOrigin(response.url(), profile.base)) {
-        const sessionTimer = setTimeout(() => persistAuthenticatedInspectorSession(entry, profile, context, stateFile).catch(() => {}), 500);
-        sessionTimer.unref();
-      }
-    });
-    context.on('request', async request => {
-      try {
-        if (inspectors.get(profile.id) !== entry) return;
-        if (!sameOrigin(request.url(), profile.base) || !/PartDisplay/.test(request.url()) || !request.postData()) return;
-        const query = requestParams.qsParse(request.postData());
-        const expectedEntry = entryKey(profile);
-        const tempState = tempStatePath(stateFile, 'capture');
-        let stateSaved = false;
-        try { await context.storageState({ path: tempState }); stateSaved = true; } catch {}
-        try {
-          await mutateProfiles(profiles => {
-            const saved = profiles.find(item => item.id === profile.id);
-            if (!saved || inspectors.get(profile.id) !== entry || entryKey(saved) !== expectedEntry) return false;
-            const templatesFile = path.join(runtimeDir(saved), 'templates.json');
-            const templates = hasCapturedTemplate(saved) ? (readJson(templatesFile, {}) || {}) : {};
-            prepareCapturedTemplates(saved, templates, query, false);
-            writeJson(templatesFile, templates);
-            if (stateSaved) {
-              try { replaceFileSync(tempState, stateFile); saved.sessionOrigin = siteOrigin(saved); } catch {}
-            }
-            saved.templateEntry = entryKey(saved);
-            saved.templateCapture = { status: '已记录', message: '已自动记录选课页面的查询参数。', updatedAt: new Date().toISOString() };
-            delete saved.precheck;
-            if (saved.routeDiscovery && !saved.routeDiscovery.verifiedAt) delete saved.routeDiscovery;
-            return true;
-          });
-        } finally {
-          try { fs.rmSync(tempState, { force: true }); } catch {}
-        }
-      } catch {}
-    });
-    const opened = await navigateWithSavedLogin(entry, profile, profile.base + profile.indexPath + '?gnmkdm=' + profile.gnmkdm + '&layout=default');
-    let warning = opened.warning;
-    const loginFill = opened.loginFill;
-    try {
-      const finalUrl = new URL(page.url());
-      const finalCode = finalUrl.searchParams.get('gnmkdm');
-      if (finalUrl.pathname.includes('/xsxk/') && finalCode && (finalUrl.pathname !== profile.indexPath || finalCode !== profile.gnmkdm)) {
-        warning = '学校当前选课页面的路径或功能代码与已保存记录不同。请点击“重新识别选课入口”，进入该页面后再点一次查询。';
-      }
-    } catch {}
-    return { opened: true, warning, ...loginFillResult(loginFill) };
-  } catch (error) {
-    await closeInspection(profile.id);
-    throw error;
-  }
-}
-async function openSelectionPage(profile) {
-  const pending = openingInspectors.get(profile.id);
-  if (pending) {
-    const result = await pending;
-    return { ...result, opened: true, alreadyOpen: true };
-  }
-  const opening = openSelectionPageInternal(profile);
-  openingInspectors.set(profile.id, opening);
-  try {
-    return await opening;
-  } finally {
-    openingInspectors.delete(profile.id);
-  }
-}
-async function discoverSelectionRoute(profile) {
-  const expectedEntry = entryKey(profile);
-  const currentProfile = listProfiles().find(item => item.id === profile.id);
-  if (!currentProfile || entryKey(currentProfile) !== expectedEntry) throw new Error('选课地址已变更，请重新识别选课入口。');
-  await closeInspection(profile.id);
-  const marked = await mutateProfiles(profiles => {
-    const savedProfile = profiles.find(item => item.id === profile.id);
-    if (!savedProfile || entryKey(savedProfile) !== expectedEntry) return false;
-    savedProfile.routeDiscovery = { status: '等待真实选课查询', startedAt: new Date().toISOString() };
-    return true;
-  });
-  if (!marked) throw new Error('选课地址已变更，请重新识别选课入口。');
-  const stateFile = path.join(runtimeDir(profile), 'state.json');
-  fs.mkdirSync(runtimeDir(profile), { recursive: true });
-  let routeWaitTimer = null;
-  let discoveryTimer = null;
-  let entry = null;
-  const clearDiscoveryTimers = () => {
-    if (routeWaitTimer) { clearTimeout(routeWaitTimer); routeWaitTimer = null; }
-    if (discoveryTimer) { clearTimeout(discoveryTimer); discoveryTimer = null; }
-    if (entry) { entry.routeWaitTimer = null; entry.discoveryTimer = null; }
-  };
-  let browser = null;
-  try {
-    browser = await playwright.chromium.launch({ headless: process.env.DASHBOARD_TEST_HEADLESS === '1' });
-    const currentAfterLaunch = listProfiles().find(item => item.id === profile.id);
-    if (!currentAfterLaunch || entryKey(currentAfterLaunch) !== expectedEntry) {
-      try { await browser.close(); } catch {}
-      throw new Error('选课地址已变更，请重新识别选课入口。');
-    }
-    entry = { browser, page: null, loginFillPromise: null, sessionPersistPromise: null, loginFormSeen: false, loginSessionCaptured: false, lastLoginFill: emptyLoginFill(), navigationWarning: '', routeWaitTimer: null, discoveryTimer: null, isRouteDiscovery: true };
-    inspectors.set(profile.id, entry);
-    browser.on('disconnected', () => {
-      const isCurrent = inspectors.get(profile.id) === entry;
-      if (isCurrent) inspectors.delete(profile.id);
-      clearDiscoveryTimers();
-      if (!isCurrent) return;
-      mutateProfiles(profiles => {
-        const saved = profiles.find(item => item.id === profile.id);
-        if (!saved || entryKey(saved) !== expectedEntry || !saved.routeDiscovery || saved.routeDiscovery.verifiedAt) return false;
-        saved.routeDiscovery = { ...saved.routeDiscovery, status: '识别已停止', message: '浏览器已关闭，尚未记录到选课查询；请重新识别后在选课页点一次查询。', updatedAt: new Date().toISOString() };
-        return true;
-      }).catch(() => {});
-    });
-    discoveryTimer = setTimeout(() => {
-      discoveryTimer = null;
-      if (entry) entry.discoveryTimer = null;
-      if (inspectors.get(profile.id) !== entry) return;
-      mutateProfiles(profiles => {
-        const saved = profiles.find(item => item.id === profile.id);
-        if (!saved || entryKey(saved) !== expectedEntry || !saved.routeDiscovery || saved.routeDiscovery.verifiedAt) return false;
-        if (saved.routeDiscovery.status !== '等待真实选课查询') return false;
-        saved.routeDiscovery = { ...saved.routeDiscovery, status: '识别已超时', message: '选课入口识别已超时，请重新点击“重新识别选课入口”，并在打开的窗口里进入选课页点一次查询。', updatedAt: new Date().toISOString() };
-        return true;
-      }).catch(() => {});
-    }, ROUTE_DISCOVERY_TIMEOUT_MS);
-    discoveryTimer.unref();
-    entry.discoveryTimer = discoveryTimer;
-    const context = await browser.newContext(hasUsableSession(profile) ? { storageState: stateFile } : {});
-    const page = await context.newPage();
-    entry.page = page;
-    let discovered = false;
-    let candidate = null;
-    const recordRoute = url => {
-      let target;
-      try { target = new URL(url); } catch { return; }
-      if (!sameOrigin(url, profile.base)) return;
-      const code = target.searchParams.get('gnmkdm');
-      if (!code || !target.pathname.includes('/xsxk/')) return;
-      candidate = { indexPath: target.pathname, gnmkdm: code };
-    };
-    const armRouteWait = () => {
-      if (!candidate || routeWaitTimer) return;
-      routeWaitTimer = setTimeout(() => {
-        routeWaitTimer = null;
-        if (entry) entry.routeWaitTimer = null;
-        if (inspectors.get(profile.id) !== entry) return;
-        mutateProfiles(profiles => {
-          const saved = profiles.find(item => item.id === profile.id);
-          if (!saved || entryKey(saved) !== expectedEntry || !saved.routeDiscovery || saved.routeDiscovery.verifiedAt || saved.routeDiscovery.status !== '等待真实选课查询') return false;
-          saved.routeDiscovery = { ...saved.routeDiscovery, status: '需要手动查询', message: '已进入选课页，但尚未记录到课程查询；请点一次查询。', updatedAt: new Date().toISOString() };
-          return true;
-        }).catch(() => {});
-      }, 15000);
-      routeWaitTimer.unref();
-      if (entry) entry.routeWaitTimer = routeWaitTimer;
-    };
-    const attachPage = targetPage => {
-      if (targetPage === page) {
-        targetPage.on('domcontentloaded', () => {
-          if (inspectors.get(profile.id) !== entry) return;
-          beginSavedLoginFill(entry, targetPage, profile, { maxAttempts: 24, autoSubmit: false }).catch(() => {});
-          const sessionTimer = setTimeout(() => persistAuthenticatedInspectorSession(entry, profile, context, stateFile).catch(() => {}), 900);
-          sessionTimer.unref();
-        });
-      }
-      targetPage.on('framenavigated', frame => {
-        if (frame !== targetPage.mainFrame() || inspectors.get(profile.id) !== entry) return;
-        recordRoute(frame.url());
-        armRouteWait();
-      });
-    };
-    attachPage(page);
-    context.on('page', targetPage => { if (targetPage !== page) attachPage(targetPage); });
-    context.on('response', response => {
-      if (inspectors.get(profile.id) !== entry) return;
-      if (!response.ok() || !sameOrigin(response.url(), profile.base)) return;
-      const sessionTimer = setTimeout(() => persistAuthenticatedInspectorSession(entry, profile, context, stateFile, /\/xsxk\//.test(response.url()) ? true : undefined).catch(() => {}), 500);
-      sessionTimer.unref();
-    });
-    const saveCandidate = async query => {
-      if (discovered || !candidate || inspectors.get(profile.id) !== entry) return;
-      discovered = true;
-      clearDiscoveryTimers();
-      const route = { ...candidate };
-      const tempState = tempStatePath(stateFile, 'discover');
-      let stateSaved = false;
-      try { await context.storageState({ path: tempState }); stateSaved = true; } catch {}
-      try {
-        await mutateProfiles(profiles => {
-          const saved = profiles.find(item => item.id === profile.id);
-          if (!saved || inspectors.get(profile.id) !== entry || entryKey(saved) !== expectedEntry) return false;
-          setSelectionEntry(saved, { base: saved.base, ...route });
-          const templatesFile = path.join(runtimeDir(saved), 'templates.json');
-          const templates = hasCapturedTemplate(saved) ? (readJson(templatesFile, {}) || {}) : {};
-          prepareCapturedTemplates(saved, templates, query, true);
-          writeJson(templatesFile, templates);
-          if (stateSaved) {
-            try { replaceFileSync(tempState, stateFile); saved.sessionOrigin = siteOrigin(saved); } catch {}
-          }
-          saved.templateEntry = entryKey(saved);
-          saved.templateCapture = { status: '已记录', message: '已记录当前选课入口的查询参数。', updatedAt: new Date().toISOString() };
-          saved.routeDiscovery = {
-            status: '入口已确认', verifiedAt: new Date().toISOString(),
-            indexPath: route.indexPath, gnmkdm: route.gnmkdm, kklxdm: String(query.kklxdm)
-          };
-          delete saved.precheck;
-          return true;
-        });
-      } finally {
-        try { fs.rmSync(tempState, { force: true }); } catch {}
-      }
-      try {
-        await page.evaluate(text => {
-          const old = document.getElementById('__course_route_notice'); if (old) old.remove();
-          const notice = document.createElement('div'); notice.id = '__course_route_notice';
-          notice.style.cssText = 'position:fixed;z-index:2147483647;right:16px;top:16px;display:grid;grid-template-columns:1fr auto;gap:10px;align-items:start;max-width:min(390px,calc(100vw - 32px));padding:13px 10px 13px 15px;background:linear-gradient(135deg,#1677ff,#125fc8);color:#fff;border:1px solid #78b1ff;border-radius:14px;font:14px system-ui,sans-serif;box-shadow:0 14px 34px #123f7a55;opacity:0;transform:translate3d(0,-12px,0) scale(.985);transition:opacity .28s cubic-bezier(.22,1,.36,1),transform .28s cubic-bezier(.22,1,.36,1);will-change:opacity,transform';
-          const label = document.createElement('div'); label.textContent = text; label.style.cssText = 'line-height:1.5;word-break:break-word';
-          const close = document.createElement('button'); close.type = 'button'; close.textContent = '×'; close.setAttribute('aria-label','关闭提示'); close.style.cssText = 'width:26px;height:26px;margin:-3px -2px 0 0;padding:0;border:0;border-radius:50%;background:transparent;color:#fff;font:20px/24px sans-serif;cursor:pointer';
-          notice.append(label, close); document.body.appendChild(notice);
-          let closed = false; let autoTimer = 0; const dismiss = () => { if (closed) return; closed = true; clearTimeout(autoTimer); notice.style.opacity = '0'; notice.style.transform = 'translate3d(0,-8px,0) scale(.985)'; setTimeout(() => notice.remove(), 320); };
-          close.addEventListener('click', dismiss, { once:true }); requestAnimationFrame(() => { notice.style.opacity = '1'; notice.style.transform = 'translate3d(0,0,0) scale(1)'; }); autoTimer = setTimeout(dismiss, 12000);
-        }, '选课入口已确认并保存：' + route.indexPath + ' · ' + route.gnmkdm);
-      } catch {}
-    };
-    context.on('request', request => {
-      try {
-        if (inspectors.get(profile.id) !== entry) return;
-        if (!sameOrigin(request.url(), profile.base) || !/PartDisplay/.test(request.url()) || !request.postData()) return;
-        let referer = '';
-        try { referer = request.headers()['referer'] || ''; } catch {}
-        if (referer) { recordRoute(referer); armRouteWait(); }
-        const query = requestParams.qsParse(request.postData());
-        if (query.kklxdm && (query.xkxnm || query.xkxqm || query.bh_id)) saveCandidate(query).catch(() => {
-          try {
-            discovered = false;
-            mutateProfiles(profiles => {
-              const saved = profiles.find(item => item.id === profile.id);
-              if (!saved || entryKey(saved) !== expectedEntry || inspectors.get(profile.id) !== entry) return false;
-              saved.routeDiscovery = { status: '保存失败', message: '记录选课查询参数失败，请检查本机磁盘空间后重新识别。', updatedAt: new Date().toISOString() };
-              return true;
-            }).catch(() => {});
-          } catch {}
-        });
-      } catch {}
-    });
-    const opened = await navigateWithSavedLogin(entry, profile, profile.base);
-    return {
-      opened: true,
-      warning: opened.warning,
-      ...loginFillResult(opened.loginFill),
-      message: '请在浏览器中登录并从学校菜单进入选课页，再点一次查询；检测到真实选课请求后会自动保存入口。'
-    };
-  } catch (error) {
-    clearDiscoveryTimers();
-    if (entry && inspectors.get(profile.id) === entry) await closeInspection(profile.id);
-    await mutateProfiles(profiles => {
-      const saved = profiles.find(item => item.id === profile.id);
-      if (!saved || entryKey(saved) !== expectedEntry || !saved.routeDiscovery || saved.routeDiscovery.verifiedAt) return false;
-      saved.routeDiscovery = { ...saved.routeDiscovery, status: '识别已停止', message: '打开识别窗口失败或识别过程中断，请检查网络后重新点击“重新识别选课入口”。', updatedAt: new Date().toISOString() };
-      return true;
-    }).catch(() => {});
-    throw error;
-  }
-}
+
+/* ---------------------------- 执行计划与进程生命周期 ---------------------------- */
 function teachingClassIssue(profile) {
   const value = String(profile.jxb || '');
   if (!value.trim()) return '请填写教学班 ID 后再启动。';
   if (/\s/.test(value)) return '教学班 ID 中包含空格，请删除空格后再启动。';
+  const second = String(profile.jxb2 || '');
+  if (/\s/.test(second)) return '第二门教学班 ID 中包含空格，请删除空格后再启动。';
   return '';
 }
 function selectionEntryIssue(profile) {
@@ -1426,181 +1015,567 @@ function selectionEntryIssue(profile) {
 function hasCourseTarget(profile) {
   return !teachingClassIssue(profile);
 }
-async function startAllProfiles(dryRun, gapSec) {
-  const all = listProfiles();
-  const gapMs = Math.round(Math.max(0.5, Math.min(60, Number(gapSec) || 2)) * 1000);
-  let started = 0;
-  let alreadyRunning = 0;
-  let skipped = 0;
-  const ordered = all.slice().sort((a, b) => Number(a.startOrder || 0) - Number(b.startOrder || 0));
-  for (const profile of ordered) {
-    if (!hasCourseTarget(profile) || hasStaleRuntime(profile) || selectionEntryIssue(profile)) { skipped++; continue; }
-    if (running.has(profile.id) || scheduled.has(profile.id)) { alreadyRunning++; continue; }
-    const delay = started * gapMs;
-    if (delay) {
-      const timer = setTimeout(() => startScheduledProfile(profile.id, dryRun, false), delay);
-      scheduled.set(profile.id, timer);
-    } else {
-      const ok = await startLocked(profile.id, Boolean(dryRun), false);
-      if (!ok) { skipped++; continue; }
-    }
-    started++;
-  }
-  return { started, alreadyRunning, skipped, gapSec: gapMs / 1000 };
+function startAllProfiles(dryRun, gapSec) { return startBatch(dryRun, gapSec, false); }
+function startReadyProfiles(dryRun, gapSec) { return startBatch(dryRun, gapSec, true); }
+function cancelQueued(id) {
+  const job = scheduled.get(id);
+  if (!job) return;
+  clearTimeout(job.timer);
+  scheduled.delete(id);
+  job.report('已取消');
 }
-async function startReadyProfiles(dryRun, gapSec) {
-  const all = listProfiles();
-  const gapMs = Math.round(Math.max(0.5, Math.min(60, Number(gapSec) || 2)) * 1000);
-  let started = 0; let alreadyRunning = 0; let notReady = 0;
-  for (const profile of all.slice().sort((a, b) => Number(a.startOrder) - Number(b.startOrder))) {
-    if (!isProfileReady(profile)) { notReady++; continue; }
-    if (running.has(profile.id) || scheduled.has(profile.id)) { alreadyRunning++; continue; }
-    const delay = started * gapMs;
-    if (delay) { const timer = setTimeout(() => startScheduledProfile(profile.id, dryRun, true), delay); scheduled.set(profile.id, timer); }
-    else {
-      const ok = await startLocked(profile.id, Boolean(dryRun), true);
-      if (!ok) { notReady++; continue; }
-    }
-    started++;
-  }
-  return { started, alreadyRunning, notReady, gapSec: gapMs / 1000 };
+function eligible(profile, readyOnly, memo) {
+  const m = isMemoObj(memo) ? memo : null;
+  return profile && !isGlobalSafetyBlocked() && !getHold(profile) && !inspectors.get(profile.id)?.verifying &&
+    !running.get(profile.id)?.runner.verifying && hasCourseTarget(profile) && !hasStaleRuntime(profile, m) &&
+    !selectionEntryIssue(profile) && inspectProfileLedgerSafety(profile).ok &&
+    (!readyOnly || isProfileReady(profile, m));
 }
-function startLocked(id, dryRunOverride, requireReady) {
-  return withProfilesLock(() => {
-    const profiles = readProfilesStrict();
-    const profile = profiles.find(item => item.id === id);
-    if (!profile) return false;
-    if (!hasCourseTarget(profile) || hasStaleRuntime(profile) || selectionEntryIssue(profile)) return false;
-    if (requireReady && !isProfileReady(profile)) return false;
-    if (running.has(id)) return false;
-    start(profile, dryRunOverride);
-    return true;
+function eligibilityCheck(profile, readyOnly, memo) {
+  if (!profile) return { ok: false, reason: '档案不存在', configKey: '' };
+  const m = isMemoObj(memo) ? memo : {};
+  const key = precheckInputKey(profile, m);
+  if (isGlobalSafetyBlocked()) {
+    return { ok: false, reason: (safetyState.protection && safetyState.protection.message) || (safetyState.protectionWriteFailure && safetyState.protectionWriteFailure.message) || '安全保护文件异常，已全局暂停', configKey: key };
+  }
+  const hold = getHold(profile);
+  if (hold) return { ok: false, reason: holdLabel(hold), configKey: key };
+  const ledgerSafety = inspectProfileLedgerSafety(profile, { useTtl: true });
+  if (!ledgerSafety.ok) return { ok: false, reason: ledgerSafety.error, configKey: key };
+  if (inspectors.get(profile.id)?.verifying || running.get(profile.id)?.runner.verifying) {
+    return { ok: false, reason: '等待人工验证', configKey: key };
+  }
+  const tcIssue = teachingClassIssue(profile);
+  if (tcIssue) return { ok: false, reason: tcIssue, configKey: key };
+  const entryIssue = selectionEntryIssue(profile);
+  if (entryIssue) return { ok: false, reason: entryIssue, configKey: key };
+  if (hasStaleRuntime(profile, m)) return { ok: false, reason: '站点或账号已变更，请重新登录并采集查询模板', configKey: key };
+  if (readyOnly && !isProfileReady(profile, m)) return { ok: false, reason: readinessLabel(profile, m), configKey: key };
+  return { ok: true, reason: '', configKey: key };
+}
+function buildPlanForRequest(options = {}) {
+  const trigger = options.trigger === 'schedule' ? 'schedule' : (options.trigger === 'single' ? 'single' : 'batch');
+  const scope = options.scope === 'ready' ? 'ready' : 'all';
+  const all = listProfiles();
+  const subset = options.profileId ? all.filter(p => p.id === options.profileId) :
+    (Array.isArray(options.profileIds) ? all.filter(p => options.profileIds.includes(p.id)) : all);
+  const globalDryRun = trigger === 'schedule' ? Boolean(options.dryRun) : (options.dryRun !== false);
+  const memoMap = new WeakMap();
+  const memoFor = p => {
+    let m = memoMap.get(p);
+    if (!m) { m = {}; memoMap.set(p, m); }
+    return m;
+  };
+  return executionPlan.buildExecutionPlan({
+    profiles: subset,
+    trigger,
+    scope,
+    globalDryRun,
+    gapSec: options.gapSec,
+    earliestSubmitAt: options.earliestSubmitAt || null,
+    stopAt: options.stopAt || null,
+    evaluateEligibility: (profile, readyOnly) => eligibilityCheck(profile, readyOnly, memoFor(profile)),
+    getRuntime: profile => runtimeInfo(profile, memoFor(profile)),
+    getPrecheckStatus: profile => isPrecheckCurrent(profile, memoFor(profile)) ? profile.precheck.status : '待校验',
+    getLoginAccount: profile => hasUsableCredentials(profile) ? maskAccount(profile.loginUsername) : '',
+    getReadiness: profile => readinessLabel(profile, memoFor(profile))
   });
 }
-async function startScheduledProfile(id, dryRun, requireReady) {
-  scheduled.delete(id);
+async function startBatch(dryRun, gapSec, readyOnly, onStatus, options = {}) {
+  if (closingDashboard) throw new Error('控制台正在关闭，请稍后重试。');
+  if (isGlobalSafetyBlocked()) {
+    const err = new Error((safetyState.protection && safetyState.protection.message) || (safetyState.protectionWriteFailure && safetyState.protectionWriteFailure.message) || '保护状态异常，已全局阻止启动，请先人工核实恢复。');
+    err.statusCode = 423;
+    throw err;
+  }
+  const filterIds = options && Array.isArray(options.profileIds) ? new Set(options.profileIds.map(String).filter(Boolean)) : null;
+  const runtimeWindow = options && options.runtimeWindow && typeof options.runtimeWindow === 'object' ? options.runtimeWindow : null;
+  const timed = typeof onStatus === 'function';
+  if (!timed && (!options || typeof options.expectedPlanHash !== 'string' || !options.expectedPlanHash.trim())) {
+    const err = new Error('缺少执行计划校验码，请通过任务预演核对后再启动。');
+    err.statusCode = 409;
+    throw err;
+  }
+  const gapMs = Math.round(Math.max(0.5, Math.min(60, Number(gapSec) || 2)) * 1000);
+  const result = { started: 0, alreadyRunning: 0, skipped: 0, notReady: 0, failed: 0, gapSec: gapMs / 1000, affectedIds: [] };
+  let immediateJob = null;
+  let immediateIndex = -1;
+  await withProfilesLock(async () => {
+    const ordered = listProfiles()
+      .filter(p => !filterIds || filterIds.has(p.id))
+      .sort((a, b) => Number(a.startOrder || 0) - Number(b.startOrder || 0));
+    if (options && options.expectedPlanHash) {
+      const currentPlan = buildPlanForRequest({
+        trigger: timed ? 'schedule' : 'batch',
+        scope: readyOnly ? 'ready' : 'all',
+        dryRun,
+        gapSec,
+        profileIds: filterIds ? [...filterIds] : undefined,
+        earliestSubmitAt: runtimeWindow && runtimeWindow.earliestSubmitAt || null,
+        stopAt: runtimeWindow && runtimeWindow.stopAt || null
+      });
+      if (currentPlan.planHash !== options.expectedPlanHash) {
+        const err = new Error('执行计划已变化（账号、站点、班号、模式或授权发生修改），请重新预演确认。');
+        err.statusCode = 409;
+        throw err;
+      }
+    }
+    let position = 0;
+    for (const [index, profile] of ordered.entries()) {
+      const id = profile.id;
+      const memo = {};
+      const report = status => { if (timed) onStatus(index, status); };
+      try {
+        if (!eligible(profile, readyOnly, memo)) {
+          result[readyOnly ? 'notReady' : 'skipped']++;
+          if (timed) report('跳过 · ' + (eligibilityCheck(profile, readyOnly, memo).reason || '配置无效'));
+          continue;
+        }
+        const effectiveDryRun = timed ? Boolean(dryRun) : (dryRun !== false ? true : Boolean(profile.dryRun));
+        const child = running.get(id);
+        const queued = scheduled.get(id);
+        if (timed && !effectiveDryRun && queued && queued.dryRun) cancelQueued(id);
+        if (scheduled.has(id) || (child && !(timed && !effectiveDryRun && child.runner.dryRun))) {
+          result.alreadyRunning++;
+          if (child) {
+            const mode = child.runner.dryRun ? '干跑' : '实跑';
+            if (timed) child.report = status => report('原' + mode + ' · ' + status);
+            report('原' + mode + ' · ' + child.runner.phase);
+          } else {
+            report(queued.dryRun ? '已有干跑排队' : '已有实跑排队');
+            if (timed) queued.report = status => report('原' + (queued.dryRun ? '干跑' : '实跑') + ' · ' + status);
+          }
+          continue;
+        }
+        const job = {
+          id, dryRun: effectiveDryRun, batchForceDryRun: !timed && dryRun !== false,
+          readyOnly, timed, report, origin: siteOrigin(profile), key: precheckInputKey(profile, memo),
+          runtimeWindow
+        };
+        const delay = position++ * gapMs;
+        scheduled.set(id, job);
+        report('等待启动');
+        if (delay) job.timer = setTimeout(() => launchJob(job), delay);
+        else {
+          immediateJob = job;
+          immediateIndex = result.affectedIds.length;
+        }
+        result.started++;
+        result.affectedIds.push(id);
+      } catch (error) {
+        result.failed++;
+        report('启动失败');
+        console.error('档案启动失败:', error.message);
+      }
+    }
+  });
+  if (immediateJob) {
+    const ok = await launchJob(immediateJob);
+    if (!ok) {
+      result.started = Math.max(0, result.started - 1);
+      result.failed++;
+      if (immediateIndex >= 0 && result.affectedIds[immediateIndex] === immediateJob.id) {
+        result.affectedIds.splice(immediateIndex, 1);
+      }
+    }
+  }
+  return result;
+}
+async function launchJob(job) {
+  const { id, readyOnly, timed } = job;
+  let { dryRun } = job;
   try {
-    await startLocked(id, Boolean(dryRun), requireReady);
+    return await withProfilesLock(async () => {
+      if (scheduled.get(id) !== job) return false;
+      const profile = readProfilesStrict().find(item => item.id === id);
+      if (!eligible(profile, readyOnly) || precheckInputKey(profile) !== job.key) {
+        job.report('未启动，配置已变或未准备');
+        return false;
+      }
+      if (!timed && !job.batchForceDryRun && Boolean(profile.dryRun)) {
+        dryRun = true;
+      }
+      const old = running.get(id);
+      if (old && timed && !dryRun && old.runner.dryRun) {
+        job.report('正在切换到实跑');
+        await stopChild(old);
+        if (scheduled.get(id) !== job) return false;
+        if (running.has(id)) throw new Error('原干跑尚未停止，未重复启动');
+      }
+      if (running.has(id)) {
+        job.report('已有进程，未重复启动');
+        return false;
+      }
+      if (inspectors.has(id) || openingInspectors.has(id)) {
+        await closeInspection(id);
+        if (scheduled.get(id) !== job || running.has(id)) return false;
+      }
+      scheduled.delete(id);
+      const launchTarget = job.runtimeWindow ? { ...profile, _runtimeWindow: job.runtimeWindow } : profile;
+      start(launchTarget, dryRun, job.report);
+      return true;
+    });
   } catch (error) {
-    const message = String(error && error.message || error);
-    console.error('计划启动失败: ' + message);
-    try {
-      const newline = String.fromCharCode(10);
-      appendManagedLog(path.join(runtimeDir(id), 'grab.log'), newline + '[控制台] 计划启动失败: ' + message + newline);
-    } catch {}
+    job.report('启动失败，请检查日志');
+    if (!running.has(id)) {
+      runnerStates.set(id, { key: job.key, dryRun, phase: '启动失败，请检查日志' });
+    }
+    console.error('计划启动失败:', error.message);
+    try { appendManagedLog(path.join(runtimeDir(id), 'grab.log'), '\n[控制台] 计划启动失败: ' + error.message + '\n'); } catch {}
+    return false;
+  } finally {
+    if (scheduled.get(id) === job) scheduled.delete(id);
   }
 }
-function start(profile, dryRunOverride) {
-  const timer = scheduled.get(profile.id);
-  if (timer) { clearTimeout(timer); scheduled.delete(profile.id); }
+function start(profile, dryRunOverride, report = () => {}) {
+  if (closingDashboard) throw new Error('控制台正在关闭，未启动任务。');
+  if (isGlobalSafetyBlocked()) throw new Error('保护状态文件异常或写入失败，已全局阻止启动，请先人工核实恢复。');
+  if (getHold(profile)) throw new Error('该账号处于保护暂停，请先核实原因并解除保护。');
+  const ledgerSafety = inspectProfileLedgerSafety(profile);
+  if (!ledgerSafety.ok) throw new Error(ledgerSafety.error);
+  cancelQueued(profile.id);
   if (running.has(profile.id)) return;
   const dir = writeRuntime(profile, dryRunOverride);
   const logFile = path.join(dir, 'grab.log');
+  logFileSizes.delete(logFile);
   const newline = String.fromCharCode(10);
   try {
     if (fs.existsSync(logFile)) {
       const previousLog = path.join(dir, 'grab.prev.log');
-      try { fs.rmSync(previousLog, { force: true }); } catch {}
       try { fs.renameSync(logFile, previousLog); } catch { try { fs.writeFileSync(logFile, '', 'utf8'); } catch {} }
     }
-    fs.writeFileSync(logFile, '[控制台] 启动（' + (dryRunOverride === undefined ? (profile.dryRun ? '干跑' : '实跑') : (dryRunOverride ? '干跑' : '实跑')) + '）' + newline, 'utf8');
+    const headerLine = '[控制台] 启动（' + (dryRunOverride === undefined ? (profile.dryRun ? '干跑' : '实跑') : (dryRunOverride ? '干跑' : '实跑')) + '）' + newline;
+    fs.writeFileSync(logFile, headerLine, 'utf8');
+    logFileSizes.set(logFile, Buffer.byteLength(headerLine, 'utf8'));
   } catch {}
   const env = { ...process.env, NODE_PATH: path.join(ROOT, 'node_modules') + (process.env.NODE_PATH ? ';' + process.env.NODE_PATH : ''), DASHBOARD_PARENT_PID: String(process.pid) };
-  const child = spawn(process.execPath, ['grab.js'], { cwd: dir, env, windowsHide: false });
+  const child = runnerPool ? runnerPool.start(dir) : spawn(process.execPath, ['grab.js'], {
+    cwd: dir, env, windowsHide: false, stdio: ['ignore', 'pipe', 'pipe', 'ipc']
+  });
+  child.runner = {
+    key: precheckInputKey(profile), origin: siteOrigin(profile), phase: '进程启动中', selection: '',
+    dryRun: dryRunOverride === undefined ? !!profile.dryRun : dryRunOverride
+  };
+  child.report = report;
   running.set(profile.id, child);
+  runnerStates.set(profile.id, child.runner);
   const append = chunk => appendManagedLog(logFile, chunk);
-  child.stdout.on('data', append); child.stderr.on('data', append);
-  child.on('error', e => {
+  child.stdout.on('data', append);
+  child.stderr.on('data', append);
+  child.on('message', event => {
+    if (!event || event.type !== 'runner' || running.get(profile.id) !== child) return;
+    if (isAccountOnlyHold(event.restriction) && getHold(profile)) return;
+    if (event.restriction) { pauseRestricted(profile, event.restriction, child); return; }
+    if (getHold(profile)) return;
+    if (typeof event.verifying === 'boolean') child.runner.verifying = event.verifying;
+    if (event.phase) child.runner.phase = event.phase;
+    if (event.selection) child.runner.selection = event.selection;
+    if (event.lastUpdatedAt) child.runner.lastUpdatedAt = event.lastUpdatedAt;
+    if (event.lastLatencyMs !== undefined) child.runner.lastLatencyMs = event.lastLatencyMs;
+    if (typeof event.lastError === 'string') child.runner.lastError = event.lastError;
+    if (typeof event.pendingCount === 'number') child.runner.pendingCount = event.pendingCount;
+    child.report(child.runner.phase);
+  });
+  const finish = phase => {
+    if (running.get(profile.id) !== child) return;
+    running.delete(profile.id);
+    child.runner.phase = phase;
+    child.report(phase);
+  };
+  child.once('error', e => {
     append(newline + '启动失败: ' + e.message + newline);
-    if (running.get(profile.id) === child) running.delete(profile.id);
+    finish('启动失败');
   });
-  child.on('exit', (code, signal) => {
-    append(newline + '[控制台] 已停止（' + (signal || ('退出码 ' + code)) + '）' + newline);
-    if (running.get(profile.id) === child) running.delete(profile.id);
+  child.once('exit', (code, signal) => {
+    const hold = getHold(profile);
+    if (hold) {
+      append(newline + '[控制台] ' + holdLabel(hold) + '，请核实后手动解除保护。' + newline);
+      finish(holdLabel(hold));
+    } else if (code === 0 && child.runner.phase === '已完成') {
+      append(newline + '[控制台] 已完成，已释放本账号的运行资源' + newline);
+      finish('已完成');
+    } else {
+      append(newline + '[控制台] 已停止（' + (signal || ('退出码 ' + code)) + '）' + newline);
+      finish(child.stopping ? '已停止' : '进程退出，请检查日志');
+    }
   });
+  child.report(child.runner.phase);
 }
-function stop(id) {
-  const timer = scheduled.get(id);
-  if (timer) { clearTimeout(timer); scheduled.delete(id); }
+function stop(id, timeoutMs) {
+  cancelQueued(id);
   const child = running.get(id);
-  if (!child) return Promise.resolve();
+  return child ? stopChild(child, timeoutMs) : Promise.resolve({ stopped: true });
+}
+function isPidAlive(pid) {
+  if (!pid || !Number.isFinite(Number(pid))) return false;
+  try { process.kill(Number(pid), 0); return true; }
+  catch (err) { return !(err && err.code === 'ESRCH'); }
+}
+function stopChild(child, timeoutMs = 8000) {
+  child.stopping = true;
+  if (child.stop) {
+    const retryOpts = child.runner && child.runner.stopFailed ? { retry: true, force: true } : undefined;
+    return new Promise(resolve => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        if (child.runner) {
+          child.runner.stopFailed = true;
+          child.runner.phase = '停止未确认，请重试';
+        }
+        resolve({ stopped: false, error: '停止未确认（等待任务退出超时），请重试。' });
+      }, timeoutMs);
+      timer.unref && timer.unref();
+      Promise.resolve(child.stop(retryOpts)).then(() => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (child.runner) child.runner.stopFailed = false;
+        resolve({ stopped: true });
+      }).catch(err => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (child.runner) {
+          child.runner.stopFailed = true;
+          child.runner.phase = '停止未确认，请重试';
+        }
+        resolve({ stopped: false, error: String(err && err.message || err) });
+      });
+    });
+  }
   return new Promise(resolve => {
     let finished = false;
-    const finish = () => { if (!finished) { finished = true; resolve(); } };
-    child.once('exit', finish);
-    execFile('taskkill.exe', ['/PID', String(child.pid), '/T', '/F'], () => {
-      setTimeout(() => { try { child.kill(); } catch {} finish(); }, 800);
+    const finish = (result) => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(timer);
+      if (child.runner) child.runner.stopFailed = !result.stopped;
+      if (!result.stopped && child.runner) child.runner.phase = '停止未确认，请重试';
+      resolve(result);
+    };
+    const timer = setTimeout(() => {
+      if (!isPidAlive(child.pid)) finish({ stopped: true });
+      else finish({ stopped: false, error: '停止未确认（进程未退出），请重试。' });
+    }, timeoutMs);
+    timer.unref && timer.unref();
+    child.once('exit', () => finish({ stopped: true }));
+    execFile('taskkill.exe', ['/PID', String(child.pid), '/T', '/F'], { timeout: Math.min(4000, timeoutMs) }, () => {
+      if (finished) return;
+      try { child.kill(); } catch {}
     });
   });
 }
+let closingDashboard = false;
 async function stopAllLocalWork() {
   const ids = [...new Set([...running.keys(), ...scheduled.keys()])];
-  await Promise.all(ids.map(stop));
-  await Promise.all([...inspectors.keys()].map(closeInspection));
+  const results = await Promise.all(ids.map(id => stop(id)));
+  if (results.some(result => result?.stopped === false)) return false;
+  const windows = new Set([...inspectors.keys(), ...openingInspectors.keys()]);
+  await Promise.all([...windows].map(id => closeInspection(id)));
+  return !running.size && !scheduled.size && !inspectors.size && !openingInspectors.size;
 }
 let gracefulShutdownStarted = false;
 function gracefulShutdown() {
   if (gracefulShutdownStarted) return;
   gracefulShutdownStarted = true;
-  const timeout = setTimeout(() => process.exit(0), 5000);
+  closingDashboard = true;
+  const timeout = setTimeout(() => process.exit(0), 9500);
   timeout.unref();
-  stopAllLocalWork().finally(() => process.exit(0));
+  stopAllLocalWork().finally(() => { releaseInstanceFiles(); process.exit(0); });
 }
 process.once('SIGINT', gracefulShutdown);
 process.once('SIGTERM', gracefulShutdown);
-process.once('exit', () => {
-  for (const timer of scheduled.values()) clearTimeout(timer);
-  for (const child of running.values()) {
-    try { execFile('taskkill.exe', ['/PID', String(child.pid), '/T', '/F'], () => {}); } catch {}
-  }
-  for (const entry of inspectors.values()) { try { entry.browser.close(); } catch {} }
+
+/* ---------------------------- 定时开抢与安全保活 ---------------------------- */
+const SCHEDULE_FILE = path.join(path.dirname(DATA), 'schedule.json');
+let autoSchedule = null;
+const scheduleDomain = serverSchedule.createScheduleDomain({
+  isClosing: () => closingDashboard || Boolean(profileMigrationError),
+  isSafetyBlocked: () => isGlobalSafetyBlocked() || Boolean(safetyState.schedule),
+  fs, path, URL,
+  SCHEDULE_FILE, schedulerLib, protection,
+  getPlaywright: () => getPlaywright(),
+  getAutoSchedule: () => autoSchedule,
+  setAutoSchedule: next => { autoSchedule = next; },
+  batchTimers, sessionChecks,
+  running, scheduled, inspectors, openingInspectors,
+  writeJson: (file, value) => writeJson(file, value),
+  listProfiles: () => listProfiles(),
+  eligible: (p, readyOnly) => eligible(p, readyOnly),
+  hasUsableSession: (p, m) => hasUsableSession(p, m),
+  runtimeDir: p => runtimeDir(p),
+  siteOrigin: p => siteOrigin(p),
+  entryKey: p => entryKey(p),
+  accountKey: p => accountKey(p),
+  selectionUrl: e => selectionUrl(e),
+  sameOrigin: (u, b) => sameOrigin(u, b),
+  looksLikeLoginPage: (t, u) => looksLikeLoginPage(t, u),
+  looksLikeAuthenticatedPortal: t => looksLikeAuthenticatedPortal(t),
+  pauseRestricted: (p, k, s) => pauseRestricted(p, k, s),
+  startBatch: (...a) => startBatch(...a),
+  autoScheduleFireAt: n => autoScheduleFireAt(n),
+  armAutoSchedule: n => armAutoSchedule(n),
+  armBatchSchedules: n => armBatchSchedules(n),
+  scheduleSessionChecks: () => scheduleSessionChecks(),
+  maintainSessions: () => maintainSessions(),
+  setTimeout: (...a) => setTimeout(...a),
+  clearTimeout: (...a) => clearTimeout(...a),
+  setInterval: (...a) => setInterval(...a),
+  clearInterval: (...a) => clearInterval(...a),
+  console,
+  now: () => Date.now()
 });
 
-const page = `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>正方选课控制台</title><style>:root{color-scheme:light;--ink:#16243a;--muted:#62718a;--line:#dbe5f1;--blue:#1769d2;--blue-dark:#1158b1;--ambient-hue:0deg;--ambient-light:0%}html{background:#f4f8fd;scroll-behavior:smooth}body{position:relative;isolation:isolate;min-height:100vh;margin:0;background:transparent;color:var(--ink);font:15px/1.5 system-ui,"Microsoft YaHei",sans-serif;scroll-behavior:smooth}.ambient-background{position:fixed;z-index:0;inset:0;overflow:hidden;pointer-events:none;background:radial-gradient(circle at 12% 8%,hsl(calc(207deg + var(--ambient-hue)) 56% calc(96% + var(--ambient-light))),transparent 34rem),radial-gradient(circle at 88% 30%,hsl(calc(220deg + var(--ambient-hue)) 45% calc(97% + var(--ambient-light))),transparent 40rem),linear-gradient(145deg,hsl(calc(211deg + var(--ambient-hue)) 42% calc(97% + var(--ambient-light))),hsl(calc(200deg + var(--ambient-hue)) 38% calc(95% + var(--ambient-light))));will-change:background}.ambient-background::after{content:"张刀宋";position:fixed;top:34px;right:max(20px,calc((100vw - 1020px)/2 + 20px));opacity:.45;color:#6a87a6;font-family:STXingkai,FZShuTi,KaiTi,STKaiti,serif;font-size:49px;font-weight:600;line-height:1;letter-spacing:4px;transform:rotate(-15deg);white-space:nowrap;pointer-events:none}main{position:relative;z-index:1;max-width:1020px;margin:32px auto 56px;padding:0 20px}h1{display:flex;align-items:baseline;gap:10px;margin:0;font-size:28px;letter-spacing:-.4px}.system-mark{color:#72839b;font-size:12px;font-weight:500;letter-spacing:0;white-space:nowrap}.note{color:var(--muted);margin:8px 0 20px}.warn{background:#fff9e9c9;border:1px solid #f0d484;padding:13px 15px;border-radius:14px;margin-bottom:14px;box-shadow:0 5px 16px #9e76110c}.toolbar{position:sticky;z-index:10;top:12px;display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:0 -8px 16px;padding:10px 8px;background:#f5f8fce6;border-bottom:1px solid #dfe8f4;backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px)}.toolbar button{margin:0}.toolbar label{display:inline-flex;align-items:center;gap:6px;margin:0;padding:8px 4px;font-size:14px;white-space:nowrap}.card{background:linear-gradient(135deg,#ffffffbd,#f3f8ff8f);border:1px solid #ffffffb8;border-radius:18px;padding:20px;margin:16px 0;box-shadow:0 8px 24px #17345d14}@supports ((backdrop-filter:blur(1px)) or (-webkit-backdrop-filter:blur(1px))){.card{backdrop-filter:blur(8px) saturate(115%);-webkit-backdrop-filter:blur(8px) saturate(115%)}}.row{display:grid;grid-template-columns:repeat(3,1fr);gap:13px}.wide{grid-column:span 3}label{display:block;font-size:13px;color:var(--muted);margin-bottom:5px}input{box-sizing:border-box;width:100%;padding:10px 11px;border:1px solid #c7d4e4;border-radius:11px;background:#ffffffd9;color:var(--ink);font:inherit;transition:border-color .18s ease,box-shadow .18s ease,background-color .18s ease}input:hover{border-color:#9eb8d6}input:focus{border-color:#4c91e9;outline:0;box-shadow:0 0 0 3px #2b7de625}input[type="checkbox"]{accent-color:var(--blue)}button{border:0;border-radius:12px;padding:10px 14px;background:linear-gradient(135deg,#2478de,#1663c5);color:#fff;font:600 14px/1.2 inherit;cursor:pointer;margin:12px 8px 0 0;box-shadow:0 4px 10px #1663c526;transition:transform .16s ease,box-shadow .16s ease,filter .16s ease}button:hover{transform:translateY(-1px);box-shadow:0 7px 16px #1663c530;filter:brightness(1.03)}button:active{transform:translateY(0) scale(.98);box-shadow:0 2px 6px #1663c522}button:focus-visible{outline:3px solid #8fc0ff;outline-offset:2px}button.secondary{background:linear-gradient(135deg,#70829b,#5b6d86);box-shadow:0 4px 10px #52657c26}button.danger{background:linear-gradient(135deg,#d45d32,#ba3d16);box-shadow:0 4px 10px #ba3d1626}pre{background:#111d2edb;color:#d5e1f0;white-space:pre-wrap;max-height:240px;overflow:auto;padding:13px 14px;border:1px solid #ffffff21;border-radius:13px;line-height:1.55;scrollbar-color:#526d8e #111d2e}pre::-webkit-scrollbar{width:10px}pre::-webkit-scrollbar-thumb{background:#526d8e;border:3px solid #111d2e;border-radius:10px}small{color:var(--muted)}.overview{margin:12px 0 16px;padding:13px 15px;border:1px solid #ffffffb8;background:#edf5ffbc;border-radius:14px;color:#1e4976;box-shadow:0 5px 16px #1c61900b}.save-state{display:block;margin:-4px 0 7px;text-align:right;font-size:13px;color:#198754}.save-state.dirty{color:#b45309}.save-state.saving{color:#1667c7}.save-state.error{color:#b91c1c}.status{display:flex;flex-wrap:wrap;align-items:center;gap:8px 10px;margin-bottom:15px;padding:12px 13px;border:1px solid #d6e3f1;border-radius:13px;background:#f8fbff;color:#36506d;font-weight:600}.status.run{border-color:#b9e2cd;background:#f2fcf6;color:#167043}.status.stop{background:#fffaf1;color:#8f5e0b}.status-primary{font-size:15px}.readiness-badge{padding:3px 8px;border-radius:999px;background:#fff0cc;color:#976000;font-size:12px}.readiness-badge.ready{background:#dff6e8;color:#147343}.login-badge{font-size:12px;color:#58708e}.readiness-grid{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:8px;margin:10px 0 7px}.readiness-item{padding:8px 10px;border:1px solid #d5e3f3;border-radius:11px;background:#ffffffa8;font-size:13px}.readiness-item strong{display:block;font-size:20px;line-height:1.15;color:#173b66}.readiness-item.ready strong{color:#167043}.readiness-item.alert strong{color:#a96008}.readiness-item.has-details{position:relative;cursor:help;border-color:#a9c8e8;background:#f2f8ff}.readiness-item.has-details::after{content:attr(data-issues);position:absolute;z-index:30;top:calc(100% + 10px);right:0;width:max-content;max-width:min(360px,calc(100vw - 48px));padding:11px 13px;border:1px solid #b9d2eb;border-radius:13px;background:linear-gradient(135deg,#f8fcffed,#e3f0fcdc);color:#254b72;font-size:12px;font-weight:500;line-height:1.55;white-space:pre-line;box-shadow:0 12px 28px #17345d2b;backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);opacity:0;transform:translate3d(0,-5px,0) scale(.98);pointer-events:none;transition:opacity .18s ease,transform .18s ease}.readiness-item.has-details::before{content:"";position:absolute;z-index:31;right:18px;top:calc(100% + 5px);width:9px;height:9px;border-top:1px solid #b9d2eb;border-left:1px solid #b9d2eb;background:#eff7ff;transform:rotate(45deg);opacity:0;transition:opacity .18s ease}.readiness-item.has-details:hover::after,.readiness-item.has-details:hover::before{opacity:1}.readiness-item.has-details:hover::after{transform:translate3d(0,0,0) scale(1)}.readiness-detail{display:block;flex-basis:100%;font-weight:500}.report-modal{position:fixed;z-index:2147483645;inset:0;display:grid;place-items:center;padding:20px;background:#10243b59;backdrop-filter:blur(4px)}.report-panel{width:min(980px,100%);max-height:min(78vh,760px);overflow:auto;padding:18px;border:1px solid #ffffffb8;border-radius:18px;background:#f8fbffed;box-shadow:0 22px 60px #10243b44}.report-head{display:flex;align-items:center;justify-content:space-between;gap:12px}.report-head h2{margin:0;font-size:19px}.report-close{margin:0}.report-table{width:100%;margin-top:14px;border-collapse:collapse;font-size:13px}.report-table th,.report-table td{padding:10px;text-align:left;vertical-align:top;border-bottom:1px solid #dce7f2}.report-table th{position:sticky;top:-18px;background:#f8fbff;color:#36506d}.report-table th:first-child,.report-table td:first-child{min-width:80px}.report-table th:nth-child(n+2):nth-child(-n+4),.report-table td:nth-child(n+2):nth-child(-n+4){min-width:64px;white-space:nowrap}.input-hint{display:block;min-height:18px;margin-top:4px;color:#a64a08;font-size:12px;font-weight:600}.input-hint:not(:empty){padding:6px 8px;border:1px solid #efbc78;border-radius:8px;background:#fff0db}.input-invalid{border-color:#d98a3d!important;box-shadow:0 0 0 3px #e6a15336}.advanced,.history{margin-top:14px;padding:10px 12px;border:1px solid #dbe6f3;border-radius:12px;background:#ffffff73}.advanced summary,.history summary{cursor:pointer;color:#486784;font-weight:600}.advanced .row{margin-top:12px}.history-list{display:grid;gap:6px;margin-top:9px}.history-item{font-size:12px;color:#5b6e84}.history-item b{color:#254c75}.actions{margin-top:2px}#toast-host{position:fixed;z-index:2147483646;top:20px;right:20px;width:min(390px,calc(100vw - 32px));display:grid;gap:10px;pointer-events:none}body.report-open #toast-host{display:none}.toast{position:relative;display:grid;grid-template-columns:1fr auto;gap:12px;align-items:start;padding:14px 12px 14px 16px;border:1px solid #8eb7e7;border-radius:16px;background:linear-gradient(135deg,#e7f2ff,#cfe4fb);color:#12385f;box-shadow:0 16px 36px #123d6a3b;opacity:0;transform:translate3d(0,-12px,0) scale(.985);transition:opacity .28s cubic-bezier(.22,1,.36,1),transform .28s cubic-bezier(.22,1,.36,1);will-change:opacity,transform;pointer-events:auto;contain:layout paint}.toast.show{opacity:1;transform:translate3d(0,0,0) scale(1)}.toast.leaving{opacity:0;transform:translate3d(0,-8px,0) scale(.985)}.toast-text{line-height:1.5;word-break:break-word}.toast-close{width:28px;height:28px;margin:-3px -2px 0 0;padding:0;border:0;border-radius:50%;background:transparent;color:#365c86;font-size:21px;line-height:26px;box-shadow:none}.toast-close:hover{background:#e7effa;color:#173b66;box-shadow:none}@media(prefers-reduced-motion:reduce){*,*::before,*::after{scroll-behavior:auto!important;transition-duration:.01ms!important;animation-duration:.01ms!important}.ambient-background{will-change:auto}.ambient-background::after{will-change:auto}}@media(max-width:760px){main{margin-top:22px;padding:0 14px}.row{grid-template-columns:1fr}.wide{grid-column:auto}.readiness-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.readiness-item:last-child{grid-column:1/-1}.toolbar{position:static;top:auto;margin:0 -6px 14px;padding:9px 6px}.toolbar label{font-size:13px}.card{padding:16px;border-radius:16px}#toast-host{top:12px;right:16px}}.selection-url{margin:16px 0;padding:14px;border:1px solid var(--line);border-radius:13px;background:#f8fbff}.selection-url-row{display:flex;gap:8px;align-items:center}.selection-url-row input{min-width:0;flex:1}.selection-url-row button{flex:none;margin:0}.selection-url small{display:block;margin-top:6px}@media(max-width:760px){.selection-url-row{flex-direction:column;align-items:stretch}.selection-url-row button{width:100%}}</style><div class="ambient-background" aria-hidden="true"></div><main><h1>正方选课控制台<span class="system-mark">基于正方系统</span></h1><p class="note">仅在本机运行 · 每个档案的登录会话、配置与日志均独立保存。</p><div class="warn">请仅管理本人或已明确授权的账号。先保持“干跑”开启，确认课程匹配完全正确后再关闭。</div><div class="toolbar"><button onclick="setAllDryRun(true)">全部开启干跑</button><button class="secondary" onclick="setAllDryRun(false)">全部取消干跑</button><button onclick="precheckAll()">批量预检</button><button class="secondary" onclick="checkLoginAll()">检查全部登录</button><button class="secondary" onclick="showReadinessReport()">开抢前检查报告</button><button onclick="startAll()">总启动</button><button onclick="startReady()">只启动已准备账户</button><label style="display:inline;font-size:14px"><input id="global-dry-run" type="checkbox" checked style="width:auto"> 总启动采用干跑</label><label style="display:inline;font-size:14px">启动间隔 <input id="global-start-gap" type="number" min="0.5" max="60" step="0.5" value="2" style="width:70px"> 秒</label><button onclick="add()">新增账号档案</button><button class="danger" onclick="shutdown()">结束全部运行并关闭控制台</button></div><div id="overview" class="overview">正在读取开抢准备状态…</div><div id="profiles"></div></main><div id="report-host"></div><div id="toast-host" aria-live="polite" aria-atomic="true"></div><script>
-async function api(url,method='GET',data){let r=await fetch(url,{method,headers:{'Content-Type':'application/json'},body:data?JSON.stringify(data):undefined});let j=await r.json();if(!r.ok)throw Error(j.error||'操作失败');return j}
-function toast(message,options={}){const host=document.querySelector('#toast-host');if(!host)return{dismiss(){},update(){}};const item=document.createElement('div');item.className='toast'+(options.progress?' progress':'');const text=document.createElement('div');text.className='toast-text';text.textContent=String(message||'操作完成');const close=document.createElement('button');close.type='button';close.className='toast-close';close.setAttribute('aria-label','关闭提示');close.textContent='×';item.append(text,close);host.appendChild(item);let closed=false;let autoTimer=0;let removeTimer=0;const dismiss=()=>{if(closed)return;closed=true;clearTimeout(autoTimer);item.classList.remove('show');item.classList.add('leaving');removeTimer=setTimeout(()=>{clearTimeout(removeTimer);item.remove()},320)};close.addEventListener('click',dismiss,{once:true});requestAnimationFrame(()=>item.classList.add('show'));if(!options.persistent)autoTimer=setTimeout(dismiss,12000);return{dismiss,update(next){text.textContent=String(next||'正在处理，请稍候…')}}}
-document.head.insertAdjacentHTML('beforeend','<style>button:disabled{cursor:wait;filter:saturate(.55);opacity:.72;transform:none!important;box-shadow:none!important}.toast.progress .toast-text::before{content:"⏳";margin-right:7px}</style>');
-async function runOperation(message,task){const active=document.activeElement;const button=active&&active.tagName==='BUTTON'?active:null;if(button&&button.disabled)return null;if(button){button.disabled=true;button.setAttribute('aria-busy','true')}const notice=toast(message,{persistent:true,progress:true});try{return await task()}catch(error){toast(error&&error.message?error.message:'操作失败，请稍后重试。');return null}finally{notice.dismiss();if(button&&button.isConnected){button.disabled=false;button.removeAttribute('aria-busy')}}}
-let ambientFrame=0,ambientStep=-1;function updateAmbientBackground(){ambientFrame=0;const root=document.documentElement;const range=Math.max(root.scrollHeight-window.innerHeight,1);const step=Math.round(Math.min(1,Math.max(0,window.scrollY/range))*100);if(step===ambientStep)return;ambientStep=step;root.style.setProperty('--ambient-hue',Math.round(step*.14)+'deg');root.style.setProperty('--ambient-light',(step*.012)+'%')}function requestAmbientUpdate(){if(!ambientFrame)ambientFrame=requestAnimationFrame(updateAmbientBackground)}addEventListener('scroll',requestAmbientUpdate,{passive:true});addEventListener('resize',requestAmbientUpdate,{passive:true});requestAmbientUpdate()
-function esc(x){return String(x??'').replace(/[&<>'"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;',"'":'&#39;','"':'&quot;'}[c]))}
-function field(p,k,label,wide=''){return '<div class="'+wide+'"><label>'+label+'</label><input data-k="'+k+'" value="'+esc(p[k])+'"'+(k==='jxb'?' oninput="updateTeachingClassWarning(this,true)" onchange="updateTeachingClassWarning(this,true)"':'')+'>'+(k==='jxb'?'<small class="input-hint" data-jxb-hint></small>':'')+'</div>'}
-function historyHtml(p){const items=Array.isArray(p.recentHistory)?p.recentHistory:[];if(!items.length)return '<details class="history empty"><summary>\u6700\u8fd1\u72b6\u6001\uff08\u672c\u673a\u4fdd\u7559 8 \u6761\uff09</summary><div class="history-list"><div class="history-item">\u6682\u65e0\u64cd\u4f5c\u8bb0\u5f55\u3002</div></div></details>';return '<details class="history"><summary>\u6700\u8fd1\u72b6\u6001\uff08\u672c\u673a\u4fdd\u7559 8 \u6761\uff09</summary><div class="history-list">'+items.map(item=>'<div class="history-item"><b>'+esc(item.type)+' \u00b7 '+esc(item.status)+'</b> \u00b7 '+esc(item.message)+' \u00b7 '+new Date(item.at).toLocaleString()+'</div>').join('')+'</div></details>'}
-function credentialField(p,k,label,type){return '<div><label>'+label+'</label><input type="'+type+'" autocomplete="'+(type==='password'?'current-password':'username')+'" data-k="'+k+'" value="'+esc(p[k])+'"></div>'}
-function passwordField(p){return '<div><label>\u6559\u52a1\u5bc6\u7801</label><input type="password" autocomplete="current-password" data-k="loginPassword" value="" placeholder="'+(p.hasLoginPassword?'\u5df2\u4fdd\u5b58\uff1b\u7559\u7a7a\u4e0d\u4fee\u6539':'\u8bf7\u8f93\u5165\u5bc6\u7801')+'"></div>'}
-function formatCheckTime(value){if(!value)return '';const time=new Date(value);return Number.isNaN(time.getTime())?'':time.toLocaleString('zh-CN',{hour12:false})}
+function normalizeAutoSchedule(raw) { return scheduleDomain.normalizeAutoSchedule(raw); }
+function saveAutoSchedule() { return scheduleDomain.saveAutoSchedule(); }
+function nextAutoScheduleTarget(nowVal) { return scheduleDomain.nextAutoScheduleTarget(nowVal); }
+function autoScheduleFireAt(nowVal) { return scheduleDomain.autoScheduleFireAt(nowVal); }
+function autoScheduleInfo(nowOverride) { return scheduleDomain.autoScheduleInfo(nowOverride); }
+function disableAutoScheduleOnly() { return scheduleDomain.disableAutoScheduleOnly(); }
+function clearAllBatchTimers() { return scheduleDomain.clearAllBatchTimers(); }
+function canMaintainSession(profile, schedule) { return scheduleDomain.canMaintainSession(profile, schedule); }
+function maintainSession(profile, schedule) { return scheduleDomain.maintainSession(profile, schedule); }
+function maintainSessions() { return scheduleDomain.maintainSessions(); }
+function scheduleSessionChecks() { return scheduleDomain.scheduleSessionChecks(); }
+function recordScheduleStatus(run, index, phase) { return scheduleDomain.recordScheduleStatus(run, index, phase); }
+function fireAutoSchedule(nowOverride) { return scheduleDomain.fireAutoSchedule(nowOverride); }
+function fireBatchSchedule(batchId, nowOverride) { return scheduleDomain.fireBatchSchedule(batchId, nowOverride); }
+function scheduleBatchTimer(batch, ts) { return scheduleDomain.scheduleBatchTimer(batch, ts); }
+function armBatchSchedules(nowOverride) { return scheduleDomain.armBatchSchedules(nowOverride); }
+function armAutoSchedule(nowOverride) { return scheduleDomain.armAutoSchedule(nowOverride); }
+function checkScheduleDrift(nowOverride) { return scheduleDomain.checkScheduleDrift(nowOverride); }
+function updateAutoSchedule(options) { return scheduleDomain.updateAutoSchedule(options); }
+function isBatchFiring(id) { return scheduleDomain.isBatchFiring(id); }
 
-async function load(){await flushPendingAutoSaves();let ps=await api('/api/profiles');let overview=document.querySelector('#overview'),root=document.querySelector('#profiles');let matched=ps.filter(p=>p.precheckStatus==='匹配成功').length,login=ps.filter(p=>p.readiness==='需要登录').length,missing=ps.filter(p=>p.readiness==='缺少教学班 ID').length,ready=ps.filter(p=>p.readiness==='可启动').length,other=ps.length-ready-login-missing;const issueProfiles=ps.filter(p=>!['可启动','需要登录','缺少教学班 ID'].includes(p.readiness));const issueTitle=issueProfiles.map(p=>p.name+' ('+p.readiness+' / '+p.precheckStatus+')').join('\\n');overview.innerHTML='<strong>开抢准备</strong><div class="readiness-grid"><div class="readiness-item ready"><strong>'+ready+'</strong>可启动</div><div class="readiness-item"><strong>'+matched+'</strong>上次匹配</div><div class="readiness-item alert"><strong>'+login+'</strong>需登录</div><div class="readiness-item alert"><strong>'+missing+'</strong>缺少教学班 ID</div><div class="readiness-item'+(issueProfiles.length?' has-details':'')+'"'+(issueTitle?' data-issues="'+esc(issueTitle)+'"':'')+'><strong>'+other+'</strong>待检测/异常</div></div><small>这里显示各档案最近一次保存的预检结果；“匹配成功”只表示当时找到了教学班，不代表当前已经开放选课。点击“预选校验”才会刷新。</small><br><small>“可启动”要求：教学班 ID、登录会话和查询模板齐全，且预选结果为“匹配成功”或“待开放”。</small>';root.innerHTML=ps.map(p=>'<section class="card" data-id="'+p.id+'"><small class="save-state" id="save-'+p.id+'">自动保存完成</small><div class="status '+(p.running?'run':'stop')+'"><span class="status-primary">'+(p.running?'● 运行中':p.scheduled?'● 等待启动':'● 未运行')+'</span><span class="readiness-badge '+(p.readiness==='可启动'?'ready':'')+'">准备：'+esc(p.readiness)+'</span><span class="login-badge">登录：'+esc(p.loginCheck.status||'未检测')+'</span><span>选课：'+esc(p.selectionStatus)+'</span><span>上次预选：'+esc(p.precheckStatus)+(p.precheckCheckedAt?' · '+esc(formatCheckTime(p.precheckCheckedAt)):'')+'</span>'+(p.precheckMessage?'<small>预选说明：'+esc(p.precheckMessage)+'</small>':'')+(p.routeRefreshHint?'<small style="color:#b45309">提示：'+esc(p.routeRefreshHint)+'</small>':'')+(p.readinessDetails&&p.readinessDetails.length?'<small class="readiness-detail">准备说明：'+esc(p.readinessDetails.join('；'))+'</small>':'')+(p.templateCapture?'<small>查询初始化：'+esc(p.templateCapture.status)+(p.templateCapture.message?' · '+esc(p.templateCapture.message):'')+'</small>':'')+(p.routeDiscovery?'<small>入口：'+esc(p.routeDiscovery.status)+(p.routeDiscovery.verifiedAt?' · '+esc(p.routeDiscovery.indexPath)+' · '+esc(p.routeDiscovery.gnmkdm)+' · '+new Date(p.routeDiscovery.verifiedAt).toLocaleString():'')+(p.routeDiscovery.message?' · '+esc(p.routeDiscovery.message):'')+'</small>':'')+'</div><div class="row">'+field(p,'name','档案名称')+credentialField(p,'loginUsername','教务账号','text')+passwordField(p)+field(p,'jxb','教学班 ID / 课程班号')+field(p,'kw','课程关键词（二次确认，可选）')+field(p,'intervalSec','查询间隔（秒）')+field(p,'startOrder','总启动顺序（小值优先）')+'</div><div class="selection-url"><label>完整选课页网址</label><div class="selection-url-row"><input type="url" data-selection-url aria-label="完整选课页网址" value="'+esc(p.base ? p.base+p.indexPath+'?gnmkdm='+encodeURIComponent(p.gnmkdm) : '')+'" placeholder="https://学校域名/xsxk/选课页.html?gnmkdm=功能代码"><button class="secondary" onclick="applySelectionUrl(&quot;'+p.id+'&quot;)">解析并应用网址</button></div><small>仅支持相同逻辑的正方选课页；应用后会自动填写下面的高级设置，并隔离旧地址的登录会话与查询模板。</small></div><details class="advanced"><summary>高级设置：年级过滤、教务入口与功能代码</summary><div class="row">'+field(p,'njdm_id','年级过滤（可留空）')+field(p,'base','教务系统根地址','wide')+field(p,'indexPath','选课页面路径','wide')+field(p,'gnmkdm','功能代码')+'</div></details><label><input type="checkbox" data-k="dryRun" '+(p.dryRun?'checked':'')+' style="width:auto"> 干跑：只检查匹配，不提交选课</label><div class="actions"><button onclick="save(&quot;'+p.id+'&quot;)">保存配置</button><button onclick="start(&quot;'+p.id+'&quot;)">启动</button><button class="secondary" onclick="openPage(&quot;'+p.id+'&quot;)">打开选课页</button><button class="secondary" onclick="discoverPath(&quot;'+p.id+'&quot;)">重新识别选课入口</button><button class="secondary" onclick="precheck(&quot;'+p.id+'&quot;)">预选校验</button><button class="secondary" onclick="stop(&quot;'+p.id+'&quot;)">停止</button><button class="danger" onclick="removeProfile(&quot;'+p.id+'&quot;)">删除账号</button><button class="secondary" onclick="showlog(&quot;'+p.id+'&quot;)">刷新日志</button></div>'+historyHtml(p)+'<pre id="log-'+p.id+'">点击“刷新日志”查看</pre></section>').join('');root.querySelectorAll('[data-k="jxb"]').forEach(input=>updateTeachingClassWarning(input,false))}
-function values(id){let box=document.querySelector('[data-id="'+id+'"]'),o={};box.querySelectorAll('[data-k]').forEach(x=>o[x.dataset.k]=x.type==='checkbox'?x.checked:x.value);return o}
-const autoSaveTimers=new Map(),autoSaveVersions=new Map(),autoSaveRequests=new Map();
-function setSaveState(id,text,state){const el=document.querySelector('#save-'+id);if(!el)return;el.textContent=text;el.className='save-state '+(state||'')}
-function scheduleAutoSave(id){const version=(autoSaveVersions.get(id)||0)+1;autoSaveVersions.set(id,version);setSaveState(id,'有未保存改动','dirty');clearTimeout(autoSaveTimers.get(id));const timer=setTimeout(()=>{if(autoSaveTimers.get(id)===timer)autoSaveTimers.delete(id);saveProfile(id,false,version).catch(()=>{})},900);autoSaveTimers.set(id,timer)}
-async function saveProfile(id,manual,version){if(manual){clearTimeout(autoSaveTimers.get(id));autoSaveTimers.delete(id);version=(autoSaveVersions.get(id)||0)+1;autoSaveVersions.set(id,version)}const box=document.querySelector('[data-id="'+id+'"]');if(!box)return;const data=values(id);setSaveState(id,'正在自动保存','saving');const previous=autoSaveRequests.get(id);const request=(previous||Promise.resolve()).catch(()=>{}).then(()=>api('/api/profiles/'+id,'PUT',data));autoSaveRequests.set(id,request);try{await request;if(autoSaveVersions.get(id)===version)setSaveState(id,'自动保存完成','');if(manual)toast('已保存。启动后会使用新配置。')}catch(e){if(autoSaveVersions.get(id)===version)setSaveState(id,'自动保存失败，请点击保存配置','error');if(manual)toast(e.message);throw e}finally{if(autoSaveRequests.get(id)===request)autoSaveRequests.delete(id)}}
-async function flushAutoSave(id){clearTimeout(autoSaveTimers.get(id));autoSaveTimers.delete(id);const version=(autoSaveVersions.get(id)||0)+1;autoSaveVersions.set(id,version);await saveProfile(id,false,version)}
-async function flushPendingAutoSaves(){for(const id of [...autoSaveTimers.keys()])await flushAutoSave(id);await Promise.all([...autoSaveRequests.values()])}
-function updateTeachingClassWarning(input,notify){const raw=String(input.value||'');let message='';if(!raw.trim())message='请填写教学班 ID；未填写的账户不会启动。';else if(/\\s/.test(raw))message='教学班 ID 中包含空格，请删除空格后再启动。';const hint=input.parentElement.querySelector('[data-jxb-hint]');if(hint)hint.textContent=message;input.classList.toggle('input-invalid',Boolean(message));if(!message){delete input.dataset.jxbNoticeShown;return}if(notify&&input.dataset.jxbNoticeShown!=='1'){toast(message);input.dataset.jxbNoticeShown='1'}}
-document.addEventListener('input',event=>{const input=event.target;if(!input.matches('[data-k]'))return;const box=input.closest('[data-id]');if(input.dataset.k==='jxb')updateTeachingClassWarning(input,true);if(box)scheduleAutoSave(box.dataset.id)});
-document.addEventListener('change',event=>{const input=event.target;if(!input.matches('[data-k]'))return;const box=input.closest('[data-id]');if(input.dataset.k==='jxb')updateTeachingClassWarning(input,true);if(box)scheduleAutoSave(box.dataset.id)});async function setAllDryRun(enabled){if(!enabled&&!confirm('确定要让全部账号退出干跑吗？后续单独启动可能会提交选课。'))return;return runOperation('正在更新全部账户的干跑设置，请稍候…',async()=>{await flushPendingAutoSaves();const r=await api('/api/dry-run-all','POST',{dryRun:enabled});toast('已将 '+r.updated+' 个账号设为'+(r.dryRun?'干跑':'非干跑')+'。');await load()})}async function precheckAll(){return runOperation('正在批量预检全部档案，请稍候…',async()=>{await flushPendingAutoSaves();const r=await api('/api/precheck-all','POST');toast('预检完成：已检查 '+r.checked+' 个；匹配 '+r.matched+' 个；待开放 '+r.pending+' 个；需登录 '+r.loginRequired+' 个；异常 '+r.failed+' 个。');await load()})}
-async function checkLoginAll(){return runOperation('正在检查全部账户的登录状态，请稍候…',async()=>{await flushPendingAutoSaves();const r=await api('/api/check-login-all','POST');toast('登录检查完成：有效 '+r.valid+' 个；需登录 '+r.loginRequired+' 个；检查失败 '+r.failed+' 个。');await load()})}async function startAll(){return runOperation('正在安排全部账户启动，请稍候…',async()=>{await flushPendingAutoSaves();const dryRun=document.querySelector('#global-dry-run').checked,gapSec=document.querySelector('#global-start-gap').value;const result=await api('/api/start-all','POST',{dryRun,gapSec});toast('已按启动顺序安排 '+result.started+' 个账号，每个相隔 '+result.gapSec+' 秒；已运行 '+result.alreadyRunning+' 个；跳过 '+result.skipped+' 个目标无效或换址后尚未重新初始化的账号。');await load()})}async function startReady(){return runOperation('正在安排已准备账户启动，请稍候…',async()=>{await flushPendingAutoSaves();const dryRun=document.querySelector('#global-dry-run').checked,gapSec=document.querySelector('#global-start-gap').value;const result=await api('/api/start-ready','POST',{dryRun,gapSec});toast('已安排 '+result.started+' 个可启动账户；已运行 '+result.alreadyRunning+' 个；未准备完成 '+result.notReady+' 个。');await load()})}
-async function add(){await dashboardReady;let name=prompt('档案名称（例如：小明）');if(name)return runOperation('正在新增账号档案，请稍候…',async()=>{await api('/api/profiles','POST',{name});await load();toast('账号档案已新增。')})}
-async function applySelectionUrl(id){const box=document.querySelector('[data-id="'+id+'"]');const input=box&&box.querySelector('[data-selection-url]');if(!input)return;const url=input.value.trim();return runOperation('正在解析并应用选课页网址，请稍候…',async()=>{await flushAutoSave(id);const result=await api('/api/profiles/'+id+'/selection-url','POST',{url});await load();toast(result.changed?'已更新该档案的选课地址。请在新地址重新登录并查询一次；旧地址的会话、账号密码和查询模板不会用于新站。':'选课地址没有变化。')})}
-function showLoginFill(result){if(result.loginAutoFilled){if(result.loginCaptchaDetected)toast('已自动填充教务账号和密码；检测到验证码，请填写后手动点击登录。');else if(result.loginAutoSubmitted)toast('已自动填充并提交教务系统登录。');else toast('已自动填充教务账号和密码，请确认后手动点击登录。')}if(result.loginHint)toast(result.loginHint)}
-async function save(id){return runOperation('正在保存档案配置，请稍候…',()=>saveProfile(id,true))}async function start(id){return runOperation('正在启动该账户，请稍候…',async()=>{await flushAutoSave(id);const result=await api('/api/profiles/'+id+'/start','POST');if(result.initializing){toast(result.message||'正在初始化选课页面。');if(result.warning)toast(result.warning);showLoginFill(result);waitForTemplateCapture(id).catch(()=>{});await load();return}await load()})}
-async function waitForTemplateCapture(id){for(let i=0;i<90;i++){await new Promise(resolve=>setTimeout(resolve,1000));const profiles=await api('/api/profiles');const profile=profiles.find(item=>item.id===id);const capture=profile&&profile.templateCapture;if(!capture)continue;if(capture.status==='已记录'){toast((profile.name||'该档案')+'：已自动记录查询参数。');await load();return}if(capture.status==='等待选课开放'){toast((profile.name||'该档案')+'：'+(capture.message||'登录会话已保存，当前选课入口尚未开放。'));await load();return}if(capture.status==='需要手动查询'){toast((profile.name||'该档案')+'：'+(capture.message||'请在选课页面手动点一次查询。'));await load();return}}}async function openPage(id){return runOperation('正在打开该账户的选课页面，请稍候…',async()=>{await flushAutoSave(id);const result=await api('/api/profiles/'+id+'/open-page','POST');if(result.warning)toast(result.warning);showLoginFill(result);if(!result.alreadyOpen)waitForTemplateCapture(id).catch(()=>{})})}
-async function waitForRouteDiscovery(id){for(let i=0;i<150;i++){await new Promise(resolve=>setTimeout(resolve,1000));const ps=await api('/api/profiles');const p=ps.find(item=>item.id===id);const route=p&&p.routeDiscovery;if(!route){await load();return}if(route.verifiedAt){toast('选课入口已确认并保存：'+route.indexPath+' · '+route.gnmkdm);await load();return}if(['需要手动查询','识别已停止','识别已超时','保存失败'].includes(route.status)){toast((p.name||'该档案')+'：'+(route.message||'请在选课页点一次查询后重新识别。'));await load();return}}toast('未能确认选课入口，请重新识别后在选课页点一次查询。');await load()}async function discoverPath(id){return runOperation('正在打开页面并识别选课入口，请稍候…',async()=>{await flushAutoSave(id);const r=await api('/api/profiles/'+id+'/discover-path','POST');await load();if(r.warning)toast(r.warning);showLoginFill(r);toast(r.message||'浏览器已打开，请完成登录并进入选课页。');waitForRouteDiscovery(id).catch(()=>{})})}async function precheck(id){return runOperation('正在校验该账户的课程状态，请稍候…',async()=>{await flushAutoSave(id);const result=await api('/api/profiles/'+id+'/precheck','POST');toast('预选校验完成：'+result.status+'。'+(result.message||''));await load()})}
-async function showReadinessReport(){return runOperation('正在生成开抢前检查报告，请稍候…',async()=>{await flushPendingAutoSaves();const report=await api('/api/readiness-report');const host=document.querySelector('#report-host'),toastHost=document.querySelector('#toast-host');toastHost.replaceChildren();document.body.classList.add('report-open');const rows=report.map(p=>'<tr><td>'+esc(p.name)+'</td><td>'+esc(p.readiness)+'</td><td>'+esc(p.loginStatus)+'</td><td>'+esc(p.precheckStatus)+(p.precheckCheckedAt?'<br><small>'+esc(formatCheckTime(p.precheckCheckedAt))+'</small>':'')+'</td><td>'+esc((p.details||[]).join('；'))+'</td></tr>').join('');host.innerHTML='<div class="report-modal" role="dialog" aria-modal="true"><section class="report-panel"><div class="report-head"><h2>开抢前准备检查报告</h2><button class="secondary report-close" type="button">关闭</button></div><table class="report-table"><thead><tr><th>档案</th><th>准备状态</th><th>登录</th><th>预选（最近一次）</th><th>故障定位</th></tr></thead><tbody>'+rows+'</tbody></table></section></div>';host.querySelector('.report-close').addEventListener('click',()=>{host.textContent='';toastHost.replaceChildren();document.body.classList.remove('report-open')},{once:true})})}
-async function stop(id){return runOperation('正在停止该账户，请稍候…',async()=>{await api('/api/profiles/'+id+'/stop','POST');await load();toast('该账户已停止。')})}
-async function removeProfile(id){if(!confirm('确定删除此账号档案吗？运行中的脚本会停止，并清空该账号保存的会话、密码配置、模板和日志。'))return;return runOperation('正在删除账号档案，请稍候…',async()=>{await flushPendingAutoSaves();await api('/api/profiles/'+id,'DELETE');await load();toast('账号档案已删除。')})}
-async function shutdown(){if(!confirm('将停止所有账号脚本并关闭本地控制台。确定继续吗？'))return;return runOperation('正在停止全部任务并关闭控制台，请稍候…',async()=>{await api('/api/shutdown','POST');document.body.innerHTML='<main><h1>控制台已关闭</h1><p class="note">所有由本控制台启动的账号脚本均已停止。下次双击 launch-dashboard.vbs 即可重新打开。</p></main>'})}
-async function showlog(id){return runOperation('正在读取该账户日志，请稍候…',async()=>{let j=await api('/api/profiles/'+id+'/logs');document.querySelector('#log-'+id).textContent=j.logs||'暂无日志'})}
-const dashboardReady=load();</script></html>`;
+let rawInitialSchedule = null;
+try {
+  const schedRawText = fs.readFileSync(SCHEDULE_FILE, 'utf8');
+  if (!schedRawText.trim()) {
+    safetyState.schedule = {
+      status: 'corrupted',
+      message: '定时任务文件 schedule.json 为空或被截断，已保留原文件未覆盖，已暂停自动调度。',
+      detectedAt: new Date().toISOString()
+    };
+  } else {
+    const parsedSched = JSON.parse(schedRawText);
+    if (!parsedSched || typeof parsedSched !== 'object' || Array.isArray(parsedSched)) {
+      safetyState.schedule = {
+        status: 'corrupted',
+        message: '定时任务文件 schedule.json 结构异常，已保留原文件未覆盖，已暂停自动调度。',
+        detectedAt: new Date().toISOString()
+      };
+    } else {
+      rawInitialSchedule = parsedSched;
+    }
+  }
+} catch (err) {
+  if (err && err.code !== 'ENOENT') {
+    safetyState.schedule = {
+      status: err && err.name === 'SyntaxError' ? 'corrupted' : 'io_error',
+      message: '定时任务文件 schedule.json 损坏或无法读取，已保留原文件未覆盖，已暂停自动调度。',
+      detectedAt: new Date().toISOString()
+    };
+  }
+}
+if (safetyState.schedule) console.error('[安全保护] ' + safetyState.schedule.message);
+autoSchedule = normalizeAutoSchedule(rawInitialSchedule);
+if (!safetyState.schedule && rawInitialSchedule && !rawInitialSchedule.date && !rawInitialSchedule.targetAtIso && autoSchedule.enabled && autoSchedule.targetAtIso) {
+  try { saveAutoSchedule(); } catch (e) { console.error('持久化定时目标时间失败:', e.message); }
+}
+armAutoSchedule();
+
+process.once('exit', () => {
+  scheduleDomain.stopTimers();
+  for (const job of scheduled.values()) clearTimeout(job.timer);
+  releaseInstanceFiles();
+});
+
+/* ---------------------------- 静态资源与 HTTP 路由 ---------------------------- */
+const PUBLIC_DIR = path.join(ROOT, 'public');
+const DOC_ROUTES = Object.freeze({
+  '/docs/readme': 'README.md',
+  '/docs/manual': '使用说明.md',
+  '/docs/first-read': '首次使用请先阅读.txt',
+  '/docs/license': 'LICENSE',
+  '/docs/disclaimer': 'DISCLAIMER.md',
+  '/docs/third-party': 'THIRD_PARTY_NOTICES.md'
+});
+const STATIC_ROUTES = Object.freeze({
+  '/': { file: 'index.html', contentType: 'text/html; charset=utf-8', isHtml: true },
+  '/style.css': { file: 'style.css', contentType: 'text/css; charset=utf-8', isHtml: false },
+  '/app.js': { file: 'app.js', contentType: 'application/javascript; charset=utf-8', isHtml: false }
+});
+const staticAssetCache = new Map();
+function getStaticAsset(routePath) {
+  const meta = Object.prototype.hasOwnProperty.call(STATIC_ROUTES, routePath) ? STATIC_ROUTES[routePath] : null;
+  if (!meta) return null;
+  let cached = staticAssetCache.get(routePath);
+  if (!cached) {
+    const buf = fs.readFileSync(path.join(PUBLIC_DIR, meta.file));
+    cached = { buf, contentType: meta.contentType, isHtml: meta.isHtml };
+    staticAssetCache.set(routePath, cached);
+  }
+  return cached;
+}
 
 const server = http.createServer(async (req, res) => {
   try {
-    const localOrigins = [`http://127.0.0.1:${PORT}`, `http://localhost:${PORT}`];
-    if (!localOrigins.some(origin => req.headers.host === new URL(origin).host) ||
-        (req.headers.origin && !localOrigins.includes(req.headers.origin))) return send(res, 403, {error:'只允许从本机控制台访问。'});
+    const localOrigins = getLocalOrigins();
+    if (!LOCAL_HOSTS.includes(req.headers.host) ||
+        (req.headers.origin && !LOCAL_ORIGINS.includes(req.headers.origin))) return send(res, 403, { error: '只允许从本机控制台访问。' });
+    const fetchSite = req.headers['sec-fetch-site'];
+    if (fetchSite && fetchSite !== 'same-origin' && fetchSite !== 'none') {
+      return send(res, 403, { error: '禁止跨站访问本机控制台。' });
+    }
+    if (['POST', 'PUT', 'DELETE'].includes(req.method)) {
+      const ct = req.headers['content-type'];
+      const hasBodyHeader = Number(req.headers['content-length']) > 0 || Boolean(req.headers['transfer-encoding']);
+      if ((ct && !String(ct).toLowerCase().includes('application/json')) || (!ct && hasBodyHeader)) {
+        return send(res, 415, { error: '只支持 application/json 请求体。' });
+      }
+    }
     const url = new URL(req.url, localOrigins[0]); const parts = url.pathname.split('/').filter(Boolean);
-    if (req.method === 'GET' && url.pathname === '/') { res.writeHead(200, {'Content-Type':'text/html; charset=utf-8'}); return res.end(page); }
+    if (closingDashboard && req.method !== 'GET') return send(res, 409, { error: '控制台正在关闭，请稍后重试。' });
+    if (req.method === 'GET' && url.pathname === '/favicon.ico') {
+      res.writeHead(204, { 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer' });
+      return res.end();
+    }
+    if (req.method === 'GET' && Object.prototype.hasOwnProperty.call(DOC_ROUTES, url.pathname)) {
+      try {
+        const docPath = path.join(ROOT, DOC_ROUTES[url.pathname]);
+        const docBuf = fs.readFileSync(docPath);
+        res.writeHead(200, {
+          'Content-Type': 'text/plain; charset=utf-8',
+          'Content-Length': docBuf.length,
+          'Referrer-Policy': 'no-referrer',
+          'X-Content-Type-Options': 'nosniff',
+          'Cache-Control': 'no-store'
+        });
+        return res.end(docBuf);
+      } catch {
+        return send(res, 404, { error: '文档不存在。' });
+      }
+    }
+    if (req.method === 'GET' && Object.prototype.hasOwnProperty.call(STATIC_ROUTES, url.pathname)) {
+      const asset = getStaticAsset(url.pathname);
+      if (asset) {
+        const headers = {
+          'Content-Type': asset.contentType,
+          'Content-Length': asset.buf.length,
+          'Referrer-Policy': 'no-referrer',
+          'X-Content-Type-Options': 'nosniff',
+          'Cache-Control': 'no-store'
+        };
+        if (asset.isHtml) {
+          headers['X-Frame-Options'] = 'DENY';
+          headers['Content-Security-Policy'] = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
+        }
+        res.writeHead(200, headers);
+        return res.end(asset.buf);
+      }
+    }
     if (req.method === 'POST' && url.pathname === '/api/precheck-all') {
       return send(res, 200, await precheckAllProfiles());
     }
@@ -1609,26 +1584,516 @@ const server = http.createServer(async (req, res) => {
     }
     if (req.method === 'POST' && url.pathname === '/api/dry-run-all') {
       const options = await body(req);
+      if (typeof options.dryRun !== 'boolean') {
+        return send(res, 400, { error: 'dryRun 参数必须为布尔值 true 或 false。' });
+      }
       return send(res, 200, await setAllDryRun(options.dryRun));
+    }
+    if (req.method === 'POST' && url.pathname === '/api/execution-plan') {
+      const options = await body(req);
+      return send(res, 200, buildPlanForRequest(options));
     }
     if (req.method === 'POST' && url.pathname === '/api/start-all') {
       const options = await body(req);
-      return send(res, 200, await startAllProfiles(options.dryRun !== false, options.gapSec));
+      return send(res, 200, await startBatch(options.dryRun !== false, options.gapSec, false, undefined, { expectedPlanHash: options.expectedPlanHash }));
     }
     if (req.method === 'POST' && url.pathname === '/api/start-ready') {
       const options = await body(req);
-      return send(res, 200, await startReadyProfiles(options.dryRun !== false, options.gapSec));
+      return send(res, 200, await startBatch(options.dryRun !== false, options.gapSec, true, undefined, { expectedPlanHash: options.expectedPlanHash }));
     }
-    if (req.method === 'GET' && url.pathname === '/api/profiles') return send(res, 200, listProfiles().map(profileSummary));
+    if (req.method === 'POST' && url.pathname === '/api/stop-all') {
+      const ids = [...new Set([...running.keys(), ...scheduled.keys()])];
+      const results = await Promise.all(ids.map(async pid => ({ id: pid, ...((await stop(pid)) || { stopped: true }) })));
+      const unconfirmed = results.filter(r => !r.stopped);
+      const activeBatchesCount = Array.isArray(autoSchedule.batches) ? autoSchedule.batches.filter(b => b && b.enabled).length : 0;
+      const pendingProfilesCount = countPendingAcrossProfiles();
+      return send(res, unconfirmed.length ? 409 : 200, {
+        ok: unconfirmed.length === 0,
+        total: ids.length,
+        stoppedCount: results.length - unconfirmed.length,
+        failedCount: unconfirmed.length,
+        activeBatchesCount,
+        mainScheduleEnabled: Boolean(autoSchedule && autoSchedule.enabled),
+        pendingProfilesCount,
+        results,
+        ...(unconfirmed.length ? { error: '部分账号停止未确认，请重试。' } : {})
+      });
+    }
+    if (req.method === 'GET' && url.pathname === '/api/safety') {
+      return send(res, 200, buildSafetySnapshot());
+    }
+    if (req.method === 'POST' && url.pathname === '/api/safety/resolve-protection') {
+      const opts = await body(req);
+      if (opts.confirmedManualReview !== true) {
+        return send(res, 400, { error: '请先确认已人工核对保护状态文件与学校已选课表。' });
+      }
+      if (running.size || scheduled.size) {
+        return send(res, 409, { error: '仍有运行或排队中的任务，请先全部停止后再恢复保护文件。' });
+      }
+      if (safetyState.protection && (!opts.detectedAt || opts.detectedAt !== safetyState.protection.detectedAt)) {
+        return send(res, 409, { error: '保护异常状态已变化或缺少校验戳，请刷新后再核实。' });
+      }
+      let backupPath = '';
+      if (safetyState.protection && fs.existsSync(protectionFile)) {
+        backupPath = backupCorruptedFile(protectionFile);
+      }
+      writeJson(protectionFile, [...holds.values()]);
+      safetyState.protection = null;
+      safetyState.protectionWriteFailure = null;
+      invalidateSafetySnapshotCache();
+      armAutoSchedule();
+      scheduleSessionChecks();
+      return send(res, 200, { ok: true, backupPath, preservedHoldCount: holds.size, safety: buildSafetySnapshot() });
+    }
+    if (req.method === 'POST' && url.pathname === '/api/safety/resolve-schedule') {
+      const opts = await body(req);
+      if (opts.confirmedManualReview !== true) {
+        return send(res, 400, { error: '请先确认已人工核对定时计划与学校时间。' });
+      }
+      let backupPath = '';
+      if (safetyState.schedule && fs.existsSync(SCHEDULE_FILE)) {
+        backupPath = backupCorruptedFile(SCHEDULE_FILE);
+      }
+      autoSchedule = normalizeAutoSchedule({ enabled: false, status: 'disabled', batches: [] });
+      writeJson(SCHEDULE_FILE, autoSchedule);
+      safetyState.schedule = null;
+      invalidateSafetySnapshotCache();
+      armAutoSchedule();
+      scheduleSessionChecks();
+      return send(res, 200, { ok: true, backupPath, safety: buildSafetySnapshot() });
+    }
+    if (req.method === 'GET' && url.pathname === '/api/runtime') {
+      const mem = process.memoryUsage();
+      const profs = listProfiles();
+      return send(res, 200, {
+        serverTime: Date.now(),
+        instance: cachedInstanceInfo,
+        safety: buildSafetySnapshot(profs, { useTtl: true }),
+        processMemoryMB: {
+          rss: Math.round(mem.rss / 1048576 * 10) / 10,
+          heapUsed: Math.round(mem.heapUsed / 1048576 * 10) / 10
+        },
+        batchProgress: { precheck: batchPrecheckProgress ? { ...batchPrecheckProgress } : null, loginCheck: batchLoginCheckProgress ? { ...batchLoginCheckProgress } : null },
+        schedule: autoScheduleInfo(),
+        profiles: profs.map(p => runtimeInfo(p))
+      });
+    }
+    if (req.method === 'GET' && url.pathname === '/api/schedule') return send(res, 200, autoScheduleInfo());
+    if (req.method === 'POST' && url.pathname === '/api/schedule/disable') {
+      if (safetyState.schedule) {
+        return send(res, 423, { error: safetyState.schedule.message + ' 请先人工核实并恢复后再停用或修改。' });
+      }
+      return send(res, 200, disableAutoScheduleOnly());
+    }
+    if (req.method === 'POST' && url.pathname === '/api/schedule') {
+      const options = await body(req);
+      if (safetyState.schedule) {
+        return send(res, 423, { error: safetyState.schedule.message + ' 请先人工核实并恢复后再修改定时。' });
+      }
+      const validated = schedulerLib.validateScheduleInput(options, { allowDisableOnly: true });
+      if (!validated.ok) return send(res, 400, { error: validated.error });
+      if (validated.disableOnly) return send(res, 200, disableAutoScheduleOnly());
+      const v = validated.value;
+      if (v.enabled && isGlobalSafetyBlocked()) {
+        return send(res, 423, { error: '安全保护状态异常或写入失败，已禁止启用定时任务；请先人工核实恢复。' });
+      }
+      if (v.enabled && !v.dryRun) {
+        if (typeof options.expectedPlanHash !== 'string' || !options.expectedPlanHash.trim()) {
+          return send(res, 409, { error: '启用实跑定时必须携带执行计划校验码，请重新核对后再保存。' });
+        }
+        const curPlan = buildPlanForRequest({
+          trigger: 'schedule',
+          scope: v.mode === 'ready' ? 'ready' : 'all',
+          dryRun: false,
+          gapSec: v.gapSec,
+          profileIds: v.mode === 'selected' ? v.profileIds : undefined,
+          earliestSubmitAt: v.earliestSubmitAt || null,
+          stopAt: v.stopAt || null
+        });
+        if (curPlan.planHash !== options.expectedPlanHash) {
+          return send(res, 409, { error: '确认期间定时涉及的账号配置已变化，请重新核对后再保存实跑定时。' });
+        }
+      }
+      const targetAtIso = v.date
+        ? new Date(schedulerLib.parseDateAndTime(v.date, v.at)).toISOString()
+        : (v.enabled ? new Date(schedulerLib.resolveTargetMs({ date: '', at: v.at, targetAtIso: '' }, Date.now())).toISOString() : '');
+      return send(res, 200, updateAutoSchedule({
+        enabled: v.enabled,
+        status: v.enabled ? 'armed' : 'disabled',
+        date: v.date,
+        at: v.at,
+        timeZone: v.timeZone,
+        targetAtIso,
+        leadSec: v.leadSec,
+        gapSec: v.gapSec,
+        mode: v.mode,
+        profileIds: v.profileIds,
+        keepAlive: v.keepAlive,
+        dryRun: v.dryRun,
+        earliestSubmitAt: v.earliestSubmitAt,
+        stopAt: v.stopAt
+      }));
+    }
+    if (req.method === 'GET' && url.pathname === '/api/schedules') {
+      return send(res, 200, { batches: autoScheduleInfo().batches, hints: schedulerLib.describeScheduleHints() });
+    }
+    if (req.method === 'POST' && url.pathname === '/api/schedules') {
+      const options = await body(req);
+      if (safetyState.schedule) {
+        return send(res, 423, { error: safetyState.schedule.message + ' 请先人工核实并恢复后再新增批次。' });
+      }
+      const validated = schedulerLib.validateScheduleInput(options, { allowDisableOnly: false });
+      if (!validated.ok) return send(res, 400, { error: validated.error });
+      if (validated.value.enabled && isGlobalSafetyBlocked()) {
+        return send(res, 423, { error: '安全保护状态异常或写入失败，已禁止新增启用定时批次；请先人工核实恢复。' });
+      }
+      if (validated.value.enabled && !validated.value.dryRun) {
+        if (typeof options.expectedPlanHash !== 'string' || !options.expectedPlanHash.trim()) {
+          return send(res, 409, { error: '新增实跑定时批次必须携带执行计划校验码，请重新核对后再保存。' });
+        }
+        const v = validated.value;
+        const curPlan = buildPlanForRequest({
+          trigger: 'schedule',
+          scope: v.mode === 'ready' ? 'ready' : 'all',
+          dryRun: false,
+          gapSec: v.gapSec,
+          profileIds: v.mode === 'selected' ? v.profileIds : undefined,
+          earliestSubmitAt: v.earliestSubmitAt || null,
+          stopAt: v.stopAt || null
+        });
+        if (curPlan.planHash !== options.expectedPlanHash) {
+          return send(res, 409, { error: '确认期间批次涉及的账号配置已变化，请重新核对后再新增实跑批次。' });
+        }
+      }
+      const batches = Array.isArray(autoSchedule.batches) ? autoSchedule.batches.slice() : [];
+      if (batches.length >= 50) return send(res, 400, { error: '多批次定时数量已达上限（50 个），请先删除旧批次。' });
+      const batch = schedulerLib.normalizeBatch({ ...validated.value, status: validated.value.enabled ? 'armed' : 'disabled' }, Date.now());
+      batches.push(batch);
+      const nextSchedule = { ...autoSchedule, batches };
+      writeJson(SCHEDULE_FILE, nextSchedule);
+      autoSchedule = nextSchedule;
+      armBatchSchedules();
+      return send(res, 201, { batch, batches: autoScheduleInfo().batches });
+    }
+    if (parts[0] === 'api' && parts[1] === 'schedules' && parts[2]) {
+      if (safetyState.schedule) {
+        return send(res, 423, { error: safetyState.schedule.message + ' 请先人工核实并恢复后再操作定时批次。' });
+      }
+      const bid = parts[2];
+      const isUpdate = req.method === 'PUT' && parts.length === 3;
+      const original = isUpdate && autoSchedule.batches.find(b => b.id === bid);
+      const originalStatus = original && original.status;
+      const options = isUpdate ? await body(req) : null;
+      // 读取请求体时，定时回调或其他请求可能已经提交了新列表。
+      const batches = autoSchedule.batches.slice();
+      const idx = batches.findIndex(b => b.id === bid);
+      if (idx === -1) return send(res, 404, { error: '找不到定时批次' });
+      if (req.method === 'POST' && parts.length === 4 && parts[3] === 'cancel') {
+        if (isBatchFiring(bid)) return send(res, 409, { error: '该定时批次正在启动中，无法取消，请刷新后查看状态。' });
+        if (!batches[idx].enabled && ['fired', 'missed', 'failed'].includes(batches[idx].status)) {
+          return send(res, 409, { error: '该定时批次已结束，无法取消。' });
+        }
+        batches[idx] = { ...batches[idx], enabled: false, status: 'cancelled', updatedAt: new Date().toISOString() };
+        const nextSchedule = { ...autoSchedule, batches };
+        writeJson(SCHEDULE_FILE, nextSchedule);
+        autoSchedule = nextSchedule;
+        armBatchSchedules();
+        return send(res, 200, { ok: true, batch: batches[idx] });
+      }
+      if (req.method === 'DELETE' && parts.length === 3) {
+        if (isBatchFiring(bid)) return send(res, 409, { error: '该定时批次正在启动中，无法删除，请稍后刷新重试。' });
+        batches.splice(idx, 1);
+        const nextSchedule = { ...autoSchedule, batches };
+        writeJson(SCHEDULE_FILE, nextSchedule);
+        autoSchedule = nextSchedule;
+        armBatchSchedules();
+        return send(res, 200, { ok: true });
+      }
+      if (isUpdate) {
+        const existing = batches[idx];
+        if (isBatchFiring(bid)) return send(res, 409, { error: '该定时批次正在启动中，请稍后刷新重试。' });
+        if (original !== existing || originalStatus !== existing.status) return send(res, 409, { error: '定时批次已变化，请刷新后重试。' });
+        const merged = { ...existing, ...options, id: bid };
+        if (options.leadMin === undefined && options.leadSec !== undefined) merged.leadMin = Number(options.leadSec) / 60;
+        else if (options.leadMin === undefined && existing.leadSec !== undefined) merged.leadMin = Number(existing.leadSec) / 60;
+        const validated = schedulerLib.validateScheduleInput(merged, { allowDisableOnly: false });
+        if (!validated.ok) return send(res, 400, { error: validated.error });
+        const v = validated.value;
+        if (v.enabled && isGlobalSafetyBlocked()) {
+          return send(res, 423, { error: '安全保护状态异常或写入失败，已禁止启用定时批次；请先人工核实恢复。' });
+        }
+        if (v.enabled && !v.dryRun) {
+          if (typeof options.expectedPlanHash !== 'string' || !options.expectedPlanHash.trim()) {
+            return send(res, 409, { error: '修改为实跑定时批次必须携带执行计划校验码，请重新核对后再保存。' });
+          }
+          const curPlan = buildPlanForRequest({
+            trigger: 'schedule',
+            scope: v.mode === 'ready' ? 'ready' : 'all',
+            dryRun: false,
+            gapSec: v.gapSec,
+            profileIds: v.mode === 'selected' ? v.profileIds : undefined,
+            earliestSubmitAt: v.earliestSubmitAt || null,
+            stopAt: v.stopAt || null
+          });
+          if (curPlan.planHash !== options.expectedPlanHash) {
+            return send(res, 409, { error: '确认期间批次涉及的账号配置已变化，请重新核对后再修改实跑批次。' });
+          }
+        }
+        const nowMs = Date.now();
+        let targetAtIso = '';
+        if (v.date) {
+          targetAtIso = new Date(schedulerLib.parseDateAndTime(v.date, v.at)).toISOString();
+        } else if (v.enabled) {
+          targetAtIso = (!existing.date && existing.enabled && existing.targetAtIso && existing.at === v.at)
+            ? existing.targetAtIso
+            : new Date(schedulerLib.resolveTargetMs({ date: '', at: v.at, targetAtIso: '' }, nowMs)).toISOString();
+        }
+        batches[idx] = schedulerLib.normalizeBatch({
+          ...existing,
+          ...v,
+          id: bid,
+          targetAtIso,
+          status: v.enabled ? 'armed' : (existing.status === 'armed' ? 'disabled' : existing.status),
+          updatedAt: new Date(nowMs).toISOString()
+        }, nowMs);
+        const nextSchedule = { ...autoSchedule, batches };
+        writeJson(SCHEDULE_FILE, nextSchedule);
+        autoSchedule = nextSchedule;
+        armBatchSchedules();
+        return send(res, 200, { ok: true, batch: batches[idx] });
+      }
+    }
+    if (req.method === 'GET' && url.pathname === '/api/groups') {
+      const all = listProfiles();
+      const map = new Map();
+      for (const p of all) {
+        for (const g of (Array.isArray(p.groups) ? p.groups : [])) {
+          if (!map.has(g)) map.set(g, []);
+          map.get(g).push(p.id);
+        }
+      }
+      return send(res, 200, { groups: [...map.entries()].map(([name, profileIds]) => ({ name, profileIds })) });
+    }
+    if (req.method === 'POST' && url.pathname === '/api/groups') {
+      const opts = await body(req);
+      const name = String(opts.name || '').trim();
+      if (!name) return send(res, 400, { error: '分组名称不能为空。' });
+      if (name.length > 60) return send(res, 400, { error: '分组名称不能超过 60 个字符。' });
+      const ids = new Set(Array.isArray(opts.profileIds) ? opts.profileIds.map(String).filter(Boolean) : []);
+      if (!ids.size) return send(res, 400, { error: '请至少勾选一个账号档案加入分组。' });
+      let tooMany = false;
+      await mutateProfiles(profiles => {
+        const existingGroups = new Set();
+        for (const p of profiles) {
+          for (const g of (Array.isArray(p.groups) ? p.groups : [])) existingGroups.add(g);
+        }
+        if (!existingGroups.has(name) && existingGroups.size >= 50) { tooMany = true; return false; }
+        for (const p of profiles) {
+          const cur = new Set(Array.isArray(p.groups) ? p.groups : []);
+          if (ids.has(p.id)) cur.add(name);
+          else cur.delete(name);
+          p.groups = [...cur];
+        }
+        return true;
+      });
+      if (tooMany) return send(res, 400, { error: '分组数量已达上限（50 个），请先删除不需要的分组。' });
+      return send(res, 200, { ok: true, name, count: ids.size });
+    }
+    if (req.method === 'DELETE' && parts[0] === 'api' && parts[1] === 'groups' && parts.length === 3 && parts[2]) {
+      let gname;
+      try { gname = decodeURIComponent(parts[2]); }
+      catch { return send(res, 400, { error: '分组名称编码无效。' }); }
+      await mutateProfiles(profiles => {
+        for (const p of profiles) {
+          if (Array.isArray(p.groups)) p.groups = p.groups.filter(g => g !== gname);
+        }
+        return true;
+      });
+      return send(res, 200, { ok: true, removed: gname });
+    }
+    if (req.method === 'POST' && url.pathname === '/api/batch/start') {
+      const opts = await body(req);
+      const ids = [...new Set(Array.isArray(opts.profileIds) ? opts.profileIds.map(String).filter(Boolean) : [])];
+      if (!ids.length) return send(res, 400, { error: '未选择任何账号档案。' });
+      let runtimeWindow = null;
+      if (opts.runtimeWindow && typeof opts.runtimeWindow === 'object') {
+        const winCheck = schedulerLib.validateTimeWindow(opts.runtimeWindow.earliestSubmitAt, opts.runtimeWindow.stopAt);
+        if (!winCheck.ok) return send(res, 400, { error: winCheck.error });
+        if (winCheck.earliestSubmitAt || winCheck.stopAt) {
+          runtimeWindow = { earliestSubmitAt: winCheck.earliestSubmitAt, stopAt: winCheck.stopAt };
+        }
+      }
+      return send(res, 200, await startBatch(opts.dryRun !== false, opts.gapSec, Boolean(opts.readyOnly), undefined, {
+        profileIds: ids, expectedPlanHash: opts.expectedPlanHash, runtimeWindow
+      }));
+    }
+    if (req.method === 'POST' && url.pathname === '/api/batch/stop') {
+      const opts = await body(req);
+      const ids = [...new Set(Array.isArray(opts.profileIds) ? opts.profileIds.map(String).filter(Boolean) : [])];
+      const results = await Promise.all(ids.map(async pid => {
+        const sr = await stop(pid);
+        await closeInspection(pid, { markRouteStopped: true });
+        return { id: pid, ...(sr || { stopped: true }) };
+      }));
+      const unconfirmed = results.filter(r => !r.stopped);
+      return send(res, unconfirmed.length ? 409 : 200, { ok: unconfirmed.length === 0, results, ...(unconfirmed.length ? { error: '部分账号停止未确认，请重试。' } : {}) });
+    }
+    if (req.method === 'POST' && url.pathname === '/api/batch/precheck') {
+      if (batchPrecheckRunning) return send(res, 409, { error: '批量预检正在进行中，请稍候再试。' });
+      batchPrecheckRunning = true;
+      try {
+        const opts = await body(req);
+        const ids = [...new Set(Array.isArray(opts.profileIds) ? opts.profileIds.map(String).filter(Boolean) : [])];
+        const targetSet = new Set(ids), targets = listProfiles().filter(p => targetSet.has(p.id));
+        batchPrecheckProgress = { running: true, kind: 'precheck', total: targets.length, completed: 0, checked: 0, skipped: 0, currentId: '', currentName: '', startedAt: Date.now() };
+        const summary = { checked: 0, matched: 0, partial: 0, pending: 0, loginRequired: 0, failed: 0, skipped: 0 };
+        for (const profile of targets) {
+          batchPrecheckProgress.currentId = profile.id; batchPrecheckProgress.currentName = profile.name || profile.id;
+          if (!hasCourseTarget(profile) || selectionEntryIssue(profile) || getHold(profile)) { summary.skipped++; batchPrecheckProgress.skipped = summary.skipped; batchPrecheckProgress.completed++; continue; }
+          const expectedInput = precheckInputKey(profile);
+          const result = await precheck(profile);
+          if (result && result.stale) {
+            summary.skipped++;
+            batchPrecheckProgress.skipped = summary.skipped;
+            batchPrecheckProgress.completed++;
+            continue;
+          }
+          const applied = await mutateProfiles(profiles => {
+            const target = profiles.find(item => item.id === profile.id);
+            if (!target || precheckInputKey(target) !== expectedInput) return false;
+            target.precheck = { ...result, inputKey: expectedInput, checkedAt: new Date().toISOString() };
+            recordPrecheckLoginState(target, result);
+            appendProfileHistory(target, '预选校验', result.status, result.message);
+            return true;
+          });
+          if (applied) {
+            summary.checked++;
+            if (result.status === '匹配成功') summary.matched++;
+            else if (result.status === '部分匹配') { summary.matched++; summary.partial++; }
+            else if (result.status === '待开放') summary.pending++;
+            else if (result.status === '需要登录') summary.loginRequired++;
+            else summary.failed++;
+          } else summary.skipped++;
+          batchPrecheckProgress.checked = summary.checked; batchPrecheckProgress.skipped = summary.skipped; batchPrecheckProgress.completed++;
+          await new Promise(resolve => setTimeout(resolve, 400));
+        }
+        return send(res, 200, summary);
+      } finally {
+        batchPrecheckRunning = false; batchPrecheckProgress = null;
+      }
+    }
+    if (req.method === 'GET' && url.pathname === '/api/profiles') return send(res, 200, listProfiles().map(p => profileSummary(p)));
+    if (req.method === 'GET' && url.pathname === '/api/diagnostics') {
+      const addr = server && typeof server.address === 'function' ? server.address() : null;
+      const selfListening = Boolean(server && server.listening && addr && typeof addr === 'object' && addr.port === PORT);
+      const report = await diagnosticsLib.runDiagnostics({
+        rootDir: ROOT, dataPath: DATA, schedulePath: SCHEDULE_FILE, profilesDir: PROFILES, port: PORT, selfListening, fs
+      });
+      return send(res, 200, report);
+    }
+    if (req.method === 'POST' && url.pathname === '/api/offline-drill/run') {
+      if (offlineDrillRunning) return send(res, 409, { error: '离线模拟演练正在进行中，请稍候。' });
+      offlineDrillRunning = true;
+      try { return send(res, 200, await offlineDrillLib.runOfflineDrill()); }
+      finally { offlineDrillRunning = false; }
+    }
+    if (req.method === 'GET' && url.pathname === '/api/notifications') {
+      const nFile = path.join(path.dirname(DATA), 'notifications.json');
+      const cfg = notifyLib.normalizeNotifyConfig(readJson(nFile, {}));
+      const hasWebhook = Boolean(cfg.webhook);
+      const effectiveOutbound = Boolean(cfg.enabled && cfg.webhookEnabled && hasWebhook);
+      return send(res, 200, {
+        ...cfg,
+        webhook: '',
+        hasWebhook,
+        webhookMasked: hasWebhook ? notifyLib.maskWebhookUrl(cfg.webhook) : '',
+        effectiveOutbound
+      });
+    }
+    if (req.method === 'PUT' && url.pathname === '/api/notifications') {
+      const opts = await body(req);
+      const nFile = path.join(path.dirname(DATA), 'notifications.json');
+      const existing = notifyLib.normalizeNotifyConfig(readJson(nFile, {}));
+      const incomingUrl = typeof opts.webhook === 'string' ? opts.webhook.trim() : '';
+      let resolvedWebhook = existing.webhook;
+      if (opts.clearWebhook === true) {
+        resolvedWebhook = '';
+      } else if (incomingUrl) {
+        const checked = notifyLib.validateWebhookUrl(incomingUrl);
+        if (!checked.ok) return send(res, 400, { error: checked.error });
+        resolvedWebhook = incomingUrl;
+      }
+      const next = notifyLib.normalizeNotifyConfig({
+        ...existing,
+        ...opts,
+        webhook: resolvedWebhook,
+        webhookEnabled: opts.clearWebhook === true ? false : (opts.webhookEnabled !== undefined ? opts.webhookEnabled : existing.webhookEnabled)
+      });
+      if (next.enabled && next.webhookEnabled && !next.webhook && opts.clearWebhook !== true) {
+        return send(res, 400, { error: '启用 Webhook 外发前，请先填写有效的 Webhook 地址。' });
+      }
+      writeJson(nFile, next);
+      const cleanupWarnings = [];
+      if (opts.clearWebhook === true) {
+        try { if (fs.existsSync(nFile + '.bak')) fs.unlinkSync(nFile + '.bak'); } catch (e) { cleanupWarnings.push('notifications.json.bak'); }
+        let allProfs = [];
+        try { allProfs = listProfiles(); } catch { cleanupWarnings.push('profiles.json'); }
+        for (const p of allProfs) {
+          if (running.has(p.id) || scheduled.has(p.id)) continue;
+          let d;
+          try { d = runtimeDir(p); } catch { cleanupWarnings.push(String(p && p.id || 'profile')); continue; }
+          for (const fn of ['config.json', 'config.json.bak']) {
+            const fp = path.join(d, fn);
+            try {
+              if (!fs.existsSync(fp)) continue;
+              const raw = JSON.parse(fs.readFileSync(fp, 'utf8'));
+              if (raw && raw.notify && raw.notify.webhook) {
+                raw.notify.webhook = '';
+                raw.notify.webhookEnabled = false;
+                writeJson(fp, raw);
+                if (fs.existsSync(fp + '.bak')) { try { fs.unlinkSync(fp + '.bak'); } catch {} }
+              }
+            } catch {
+              cleanupWarnings.push((p.name || p.id) + '/' + fn);
+            }
+          }
+        }
+      }
+      const hasWebhook = Boolean(next.webhook);
+      const effectiveOutbound = Boolean(next.enabled && next.webhookEnabled && hasWebhook);
+      return send(res, 200, {
+        ...next,
+        webhook: '',
+        hasWebhook,
+        webhookMasked: hasWebhook ? notifyLib.maskWebhookUrl(next.webhook) : '',
+        effectiveOutbound,
+        ...(cleanupWarnings.length ? { cleanupWarnings } : {})
+      });
+    }
     if (req.method === 'GET' && url.pathname === '/api/readiness-report') return send(res, 200, readinessReport());
     if (req.method === 'POST' && url.pathname === '/api/shutdown') {
-      await stopAllLocalWork();
-      send(res, 200, {ok:true});
-      setTimeout(() => { server.close(() => process.exit(0)); setTimeout(() => process.exit(0), 1500); }, 200);
+      const activeBatchesCount = Array.isArray(autoSchedule.batches) ? autoSchedule.batches.filter(b => b && b.enabled).length : 0;
+      const mainScheduleEnabled = Boolean(autoSchedule && autoSchedule.enabled);
+      const pendingProfilesCount = countPendingAcrossProfiles();
+      closingDashboard = true;
+      let stopped = false;
+      try { stopped = await stopAllLocalWork(); }
+      finally {
+        if (!stopped) {
+          closingDashboard = false;
+          armAutoSchedule();
+        }
+      }
+      if (!stopped) return send(res, 409, { error: '部分账号停止未确认，控制台保持打开，请重试。' });
+      send(res, 200, { ok: true, activeBatchesCount, mainScheduleEnabled, pendingProfilesCount });
+      setTimeout(() => { releaseInstanceFiles(); server.close(() => process.exit(0)); setTimeout(() => process.exit(0), 1500); }, 200);
       return;
     }
     if (req.method === 'POST' && url.pathname === '/api/profiles') {
-      const p = defaultProfile((await body(req)).name);
+      const opts = await body(req);
+      const rawName = String(opts.name || '').trim();
+      if (rawName.length > 100) return send(res, 400, { error: '档案名称不能超过 100 个字符。' });
+      const p = defaultProfile(rawName || '新账号');
       await mutateProfiles(profiles => {
         p.startOrder = nextStartOrder(profiles);
         while (profiles.some(x => x.id === p.id)) p.id = profileId();
@@ -1637,33 +2102,113 @@ const server = http.createServer(async (req, res) => {
       });
       return send(res, 201, profileSummary(p));
     }
+    if (parts[0] !== 'api' || parts[1] !== 'profiles' || !parts[2]) return send(res, 404, { error: '未找到接口' });
     const id = parts[2]; const all = listProfiles(); const profile = all.find(x => x.id === id);
-    if (!profile) return send(res, 404, {error:'找不到账号档案'});
+    if (!profile) return send(res, 404, { error: '找不到账号档案' });
     if (req.method === 'DELETE' && parts.length === 3) {
-      await mutateProfiles(profiles => {
+      if (safetyState.protection) {
+        return send(res, 423, { error: '保护状态文件已损坏，已禁止删除档案以保留恢复证据；请先人工核实恢复 protection.json。' });
+      }
+      let delOutcome = { ok: true, stopResult: { stopped: true }, cleanup: null };
+      let removedProfile = null;
+      await mutateProfiles(async profiles => {
         const index = profiles.findIndex(item => item.id === id);
         if (index === -1) return false;
-        return (async () => {
-          await closeInspection(id);
-          await stop(id);
-          clearSensitiveRuntimeData(profiles[index]);
-          profiles.splice(index, 1);
-          return true;
-        })();
+        await closeInspection(id);
+        const stopRes = await stop(id);
+        if (stopRes && stopRes.stopped === false) {
+          delOutcome = { ok: false, stopResult: stopRes, cleanup: null };
+          return false;
+        }
+        removedProfile = profiles[index];
+        profiles.splice(index, 1);
+        delOutcome = { ok: true, stopResult: stopRes, cleanup: null };
+        return true;
       });
-      return send(res, 200, {ok:true, runtimeDataCleared:true});
+      if (!delOutcome.ok) {
+        return send(res, 409, { error: delOutcome.stopResult.error || '未能确认账号任务已停止，已取消删除，请重试。', stopped: false });
+      }
+      if (removedProfile) {
+        const cleanup = clearSensitiveRuntimeData(removedProfile);
+        const removedDir = runtimeDir(removedProfile);
+        logFileSizes.delete(path.join(removedDir, 'grab.log'));
+        if (cleanup.allCleared) {
+          const resolvedProfiles = path.resolve(PROFILES);
+          const resolvedDir = path.resolve(removedDir);
+          if (resolvedDir.startsWith(resolvedProfiles + path.sep)) {
+            try { fs.rmSync(resolvedDir, { recursive: true, force: true }); } catch {}
+            invalidateJsonCache(resolvedDir);
+          }
+        }
+        if (holds.has(id) && !safetyState.protection) {
+          holds.delete(id);
+          try { persistProtectionSnapshot(); } catch {}
+        }
+        invalidateLedgerSafetyCache(id);
+        recentRestrictions.delete(id);
+        runnerStates.delete(id);
+        sessionChecks.delete(id);
+        let schedChanged = false;
+        let mainSchedDisabled = false;
+        let batchesChanged = false;
+        if (Array.isArray(autoSchedule.profileIds) && autoSchedule.profileIds.includes(id)) {
+          const nextProfileIds = autoSchedule.profileIds.filter(x => x !== id);
+          autoSchedule = { ...autoSchedule, profileIds: nextProfileIds };
+          if (autoSchedule.mode === 'selected' && autoSchedule.enabled && nextProfileIds.length === 0) {
+            autoSchedule = { ...autoSchedule, enabled: false, status: 'disabled', keepAlive: false, lastResult: '所选档案已全部删除，已自动停用定时' };
+            mainSchedDisabled = true;
+          }
+          schedChanged = true;
+        }
+        if (Array.isArray(autoSchedule.batches) && autoSchedule.batches.some(b => Array.isArray(b.profileIds) && b.profileIds.includes(id))) {
+          autoSchedule = {
+            ...autoSchedule,
+            batches: autoSchedule.batches.map(b => {
+              if (!Array.isArray(b.profileIds) || !b.profileIds.includes(id)) return b;
+              const nextIds = b.profileIds.filter(x => x !== id);
+              if (b.mode === 'selected' && b.enabled && nextIds.length === 0) {
+                return { ...b, profileIds: nextIds, enabled: false, status: 'disabled', lastResult: '所选档案已全部删除，已自动停用' };
+              }
+              return { ...b, profileIds: nextIds };
+            })
+          };
+          schedChanged = true;
+          batchesChanged = true;
+        }
+        if (schedChanged) {
+          try { saveAutoSchedule(); } catch {}
+          if (mainSchedDisabled) { armAutoSchedule(); scheduleSessionChecks(); }
+          else if (batchesChanged) armBatchSchedules();
+        }
+        delOutcome.cleanup = cleanup;
+      }
+      const c = delOutcome.cleanup || { cleared: [], failed: [], allCleared: true, backupRetentionNote: '' };
+      return send(res, 200, { ok: true, runtimeDataCleared: c.allCleared, cleanup: c });
     }
     if (req.method === 'PUT' && parts.length === 3) {
       const updates = await body(req);
       let missing = false;
+      let stopFailure = null;
+      let busyError = '';
       await mutateProfiles(async profiles => {
         const target = profiles.find(item => item.id === id);
         if (!target) { missing = true; return false; }
+        if (updates && updates.clearLoginPassword === true && (running.has(id) || scheduled.has(id))) {
+          busyError = '该账号正在运行或排队中，请先停止任务后再清除已保存密码。';
+          return false;
+        }
         const previousEntry = entryKey(target);
-        updateEditableProfile(target, updates);
-        if (entryKey(target) !== previousEntry) {
-          await stop(id);
+        const probe = JSON.parse(JSON.stringify(target));
+        const probeMeta = updateEditableProfile(probe, updates) || {};
+        const needsStop = entryKey(probe) !== previousEntry || Boolean(probeMeta.accountChanged);
+        if (needsStop) {
+          cancelQueued(id);
+          const stopRes = await stop(id);
+          if (stopRes && stopRes.stopped === false) { stopFailure = stopRes; return false; }
           await closeInspection(id);
+        }
+        updateEditableProfile(target, updates);
+        if (needsStop || probeMeta.passwordCleared) {
           try {
             fs.rmSync(path.join(runtimeDir(target), 'config.json'), { force: true });
             fs.rmSync(path.join(runtimeDir(target), 'config.json.bak'), { force: true });
@@ -1671,21 +2216,26 @@ const server = http.createServer(async (req, res) => {
         }
         return true;
       });
-      if (missing) return send(res, 404, {error:'找不到账号档案'});
+      if (missing) return send(res, 404, { error: '找不到账号档案' });
+      if (busyError) return send(res, 409, { error: busyError });
+      if (stopFailure) return send(res, 409, { error: stopFailure.error || '未能确认旧任务已停止，已取消本次变更，请先停止后重试。', stopped: false });
       const updated = listProfiles().find(item => item.id === id);
-      if (!updated) return send(res, 404, {error:'找不到账号档案'});
+      if (!updated) return send(res, 404, { error: '找不到账号档案' });
       return send(res, 200, profileSummary(updated));
     }
-    if (req.method === 'POST' && parts[3] === 'selection-url') {
+    if (req.method === 'POST' && parts.length === 4 && parts[3] === 'selection-url') {
       const entry = parseSelectionUrl((await body(req)).url);
       let changed = false;
       let missing = false;
+      let stopFailure = null;
       await mutateProfiles(async profiles => {
         const target = profiles.find(item => item.id === id);
         if (!target) { missing = true; return false; }
         changed = entryKey(target) !== selectionUrl(entry);
         if (!changed) return false;
-        await stop(id);
+        cancelQueued(id);
+        const stopRes = await stop(id);
+        if (stopRes && stopRes.stopped === false) { stopFailure = stopRes; return false; }
         await closeInspection(id);
         setSelectionEntry(target, entry);
         try {
@@ -1694,44 +2244,182 @@ const server = http.createServer(async (req, res) => {
         } catch {}
         return true;
       });
-      if (missing) return send(res, 404, {error:'找不到账号档案'});
+      if (missing) return send(res, 404, { error: '找不到账号档案' });
+      if (stopFailure) return send(res, 409, { error: stopFailure.error || '未能确认旧任务已停止，已取消选课地址变更，请先停止后重试。', stopped: false });
       const updated = listProfiles().find(item => item.id === id);
-      if (!updated) return send(res, 404, {error:'找不到账号档案'});
+      if (!updated) return send(res, 404, { error: '找不到账号档案' });
       return send(res, 200, { changed, ...entry, selectionUrl: selectionUrl(entry), profile: profileSummary(updated) });
     }
-    if (req.method === 'POST' && parts[3] === 'precheck') {
-      const expectedInput = precheckInputKey(profile);
-      const result = await precheck(profile);
-      let outcome = 'missing';
-      await mutateProfiles(profiles => {
-        const target = profiles.find(item => item.id === id);
-        if (!target) { outcome = 'missing'; return false; }
-        if (precheckInputKey(target) !== expectedInput) { outcome = 'stale'; return false; }
-        target.precheck = { ...result, checkedAt: new Date().toISOString() };
-        recordPrecheckLoginState(target, result);
-        appendProfileHistory(target, '预选校验', result.status, result.message);
-        outcome = 'ok';
-        return true;
-      });
-      if (outcome === 'missing') return send(res, 404, {error:'账号档案已删除，本次预检结果已丢弃。'});
-      if (outcome === 'stale') return send(res, 409, {error:'预检期间档案配置已变化，本次结果已丢弃，请重新预检。'});
-      return send(res, 200, result);
+    if (req.method === 'POST' && parts.length === 4 && parts[3] === 'precheck') {
+      if (profilePrecheckRunning.has(id)) return send(res, 409, { error: '该账号正在预选校验中，请稍候。' });
+      profilePrecheckRunning.add(id);
+      try {
+        const expectedInput = precheckInputKey(profile);
+        const result = await precheck(profile);
+        if (result && result.stale) return send(res, 409, { error: '预检期间档案配置已变化，本次结果已丢弃，请重新预检。' });
+        let outcome = 'missing';
+        await mutateProfiles(profiles => {
+          const target = profiles.find(item => item.id === id);
+          if (!target) { outcome = 'missing'; return false; }
+          if (precheckInputKey(target) !== expectedInput) { outcome = 'stale'; return false; }
+          target.precheck = { ...result, inputKey: expectedInput, checkedAt: new Date().toISOString() };
+          recordPrecheckLoginState(target, result);
+          appendProfileHistory(target, '预选校验', result.status, result.message);
+          outcome = 'ok';
+          return true;
+        });
+        if (outcome === 'missing') return send(res, 404, { error: '账号档案已删除，本次预检结果已丢弃。' });
+        if (outcome === 'stale') return send(res, 409, { error: '预检期间档案配置已变化，本次结果已丢弃，请重新预检。' });
+        return send(res, 200, result);
+      } finally {
+        profilePrecheckRunning.delete(id);
+      }
     }
-    if (req.method === 'POST' && parts[3] === 'discover-path') {
+    if (req.method === 'POST' && parts.length === 4 && parts[3] === 'discover-path') {
+      if (running.has(id) || scheduled.has(id)) {
+        return send(res, 409, { error: '该账号正在运行或排队中，请先停止任务后再重新识别选课入口。' });
+      }
       const entryIssue = selectionEntryIssue(profile);
-      if (entryIssue) return send(res, 400, {error: entryIssue});
+      if (entryIssue) return send(res, 400, { error: entryIssue });
       return send(res, 200, await discoverSelectionRoute(profile));
     }
-    if (req.method === 'POST' && parts[3] === 'open-page') {
+    if (req.method === 'POST' && parts.length === 4 && parts[3] === 'open-page') {
+      if (running.has(id) || scheduled.has(id)) {
+        return send(res, 409, { error: '该账号正在运行或排队中，请先停止任务后再打开检查窗口。' });
+      }
       const entryIssue = selectionEntryIssue(profile);
-      if (entryIssue) return send(res, 400, {error: entryIssue});
+      if (entryIssue) return send(res, 400, { error: entryIssue });
       return send(res, 200, await openSelectionPage(profile));
     }
-    if (req.method === 'POST' && parts[3] === 'start') {
-      const outcome = await withProfilesLock(() => {
+    if (req.method === 'POST' && parts.length === 4 && parts[3] === 'clear-protection') {
+      const options = await body(req);
+      clearProtection(profile, options.at);
+      return send(res, 200, { ok: true });
+    }
+    if (req.method === 'GET' && parts.length === 4 && parts[3] === 'quota-history') {
+      const qFile = path.join(runtimeDir(profile), 'quota-history.json');
+      const tracker = quotaHistoryLib.createQuotaTracker({ enabled: fs.existsSync(qFile), fs, filePath: qFile });
+      return send(res, 200, { enabled: Boolean(profile.quotaHistoryEnabled), series: tracker.getAll(), note: '历史余量记录仅供参考，绝不替代提交前实时核对。' });
+    }
+    if (req.method === 'GET' && parts.length === 4 && parts[3] === 'ledger') {
+      const lf = path.join(runtimeDir(profile), ledgerLib.DEFAULT_LEDGER_FILE);
+      const l = ledgerLib.createLedger({ fs, filePath: lf });
+      const accHash = accountHash(profile);
+      const legHash = legacyAccountHashFor(profile);
+      const lFilter = accHash ? { accountHash: accHash, ...(legHash ? { legacyAccountHash: legHash } : {}) } : {};
+      const info = l.inspect(lFilter);
+      const visible = (info.records || []).filter(rec => accHash ? (!rec.accountHash || rec.accountHash === accHash || (legHash && rec.accountHash === legHash)) : !rec.accountHash);
+      const latestMap = ledgerLib.latestByAttempt(visible);
+      const sorted = [...latestMap.values()].sort((a, b) => String(a.ts || '').localeCompare(String(b.ts || '')));
+      const records = sorted.filter((rec, i) => i >= sorted.length - 100 || rec.status === 'unknown');
+      const pending = ledgerLib.buildReconciliation(visible, lFilter);
+      return send(res, 200, {
+        records,
+        pending,
+        integrity: {
+          ok: info.ok,
+          status: info.status,
+          corruptedLines: info.corruptedLines || [],
+          error: info.error || ''
+        }
+      });
+    }
+    if (req.method === 'POST' && parts.length === 5 && parts[3] === 'ledger' && parts[4] === 'recover') {
+      const options = await body(req);
+      if (options.confirmedManualReview !== true) {
+        return send(res, 400, { error: '请确认已核对损坏台账备份及学校实际选退课结果。' });
+      }
+      const outcome = await withProfilesLock(async () => {
+        const current = listProfiles().find(p => p.id === id);
+        if (!current || accountKey(current) !== accountKey(profile) || runtimeDir(current) !== runtimeDir(profile)) {
+          return { code: 409, error: '账号状态已变化，请刷新后重试。' };
+        }
+        if (running.has(id) || scheduled.has(id)) {
+          return { code: 409, error: '该账号正在运行或排队中，请先停止任务后再恢复台账。' };
+        }
+        const lf = path.join(runtimeDir(current), ledgerLib.DEFAULT_LEDGER_FILE);
+        const l = ledgerLib.createLedger({ fs, filePath: lf });
+        const info = l.inspect();
+        if (info.status === 'io_error') {
+          return { code: 500, error: info.error || '无法读取提交台账文件，请检查磁盘权限。' };
+        }
+        let backupPath = '';
+        if (fs.existsSync(lf)) backupPath = backupCorruptedFile(lf);
+        const cleanText = (info.records || []).map(item => JSON.stringify(item)).join('\n') + (info.records && info.records.length ? '\n' : '');
+        const tmpPath = tempStatePath(lf, 'recover');
+        fs.writeFileSync(tmpPath, cleanText, 'utf8');
+        replaceFileSync(tmpPath, lf);
+        invalidateLedgerSafetyCache(normalizeCachePath(lf));
+        return { code: 200, ok: true, backupPath, preservedRecords: (info.records || []).length };
+      });
+      if (outcome.code !== 200) return send(res, outcome.code, { error: outcome.error });
+      return send(res, 200, { ok: true, backupPath: outcome.backupPath, preservedRecords: outcome.preservedRecords });
+    }
+    if (req.method === 'POST' && parts.length === 5 && parts[3] === 'ledger' && parts[4] === 'resolve') {
+      if (running.has(id) || scheduled.has(id)) {
+        return send(res, 409, { error: '该账号正在运行或排队中，请先停止任务后再进行人工复核。' });
+      }
+      const options = await body(req);
+      const updated = await withProfilesLock(async () => {
+        const current = listProfiles().find(p => p.id === id);
+        if (!current || accountKey(current) !== accountKey(profile) || runtimeDir(current) !== runtimeDir(profile) ||
+            running.has(id) || scheduled.has(id)) {
+          throw Object.assign(new Error('账号或任务状态已变化，请停止任务后重新复核。'), { statusCode: 409 });
+        }
+        const lf = path.join(runtimeDir(current), ledgerLib.DEFAULT_LEDGER_FILE);
+        const l = ledgerLib.createLedger({ fs, filePath: lf });
+        const accHash = accountHash(current);
+        const legHash = legacyAccountHashFor(current);
+        const resolvedRec = l.resolveManually(String(options.id || ''), String(options.status || ''), String(options.note || ''), {
+          accountHash: accHash,
+          ...(legHash ? { legacyAccountHash: legHash } : {})
+        });
+        invalidateLedgerSafetyCache(normalizeCachePath(lf));
+        return resolvedRec;
+      });
+      return send(res, 200, { ok: true, record: updated });
+    }
+    if (req.method === 'POST' && parts.length === 4 && parts[3] === 'start') {
+      const options = await body(req).catch(() => ({}));
+      const outcome = await withProfilesLock(async () => {
         const profiles = readProfilesStrict();
         const target = profiles.find(item => item.id === id);
         if (!target) return { type: 'missing' };
+        if (isGlobalSafetyBlocked()) {
+          return {
+            type: 'locked',
+            message: (safetyState.protection && safetyState.protection.message) ||
+              (safetyState.protectionWriteFailure && safetyState.protectionWriteFailure.message) ||
+              '保护状态异常，已全局阻止启动，请先人工核实恢复。'
+          };
+        }
+        const hasPlanHash = typeof options.expectedPlanHash === 'string' && options.expectedPlanHash.trim() !== '';
+        const hasConfigHash = typeof options.expectedConfigHash === 'string' && options.expectedConfigHash.trim() !== '';
+        if (!hasPlanHash && !hasConfigHash) {
+          return { type: 'conflict', message: '缺少启动校验信息或页面配置已过期，请刷新核对后再启动。' };
+        }
+        if (hasPlanHash) {
+          const currentPlan = buildPlanForRequest({ trigger: 'single', profileId: id, dryRun: target.dryRun });
+          if (currentPlan.planHash !== options.expectedPlanHash) {
+            return { type: 'conflict', message: '执行计划已变化（干跑/实跑、站点、账号、目标或换课授权已改动），请刷新重新核对。' };
+          }
+        }
+        if (hasConfigHash && typeof executionPlan.computeProfileConfigHash === 'function') {
+          const currentCfgHash = executionPlan.computeProfileConfigHash(target, templateFingerprint(target) + '\n' + String(target.sessionOrigin || ''));
+          if (currentCfgHash !== options.expectedConfigHash) {
+            return { type: 'conflict', message: '档案关键配置或查询模板已变化（干跑/实跑、站点、账号、目标、模板或换课授权已改动），请刷新重新核对。' };
+          }
+        }
+        if (typeof options.expectedDryRun === 'boolean' && options.expectedDryRun !== Boolean(target.dryRun)) {
+          return { type: 'conflict', message: '干跑/实跑状态已在其他页面变更，已阻止本次启动，请刷新核对。' };
+        }
+        if (scheduled.has(id)) {
+          return { type: 'conflict', message: '该账号已有任务在排队中，请先停止或等待排队任务完成。' };
+        }
+        if (getHold(target)) return { type: 'error', message: '该账号处于保护暂停，请先核实原因并解除保护。' };
+        const ledgerSafety = inspectProfileLedgerSafety(target);
+        if (!ledgerSafety.ok) return { type: 'locked', message: ledgerSafety.error };
+        if (runtimeInfo(target).verifying) return { type: 'error', message: '该账号正在等待人工验证，请先处理验证窗口。' };
         const targetIssue = teachingClassIssue(target);
         if (targetIssue) return { type: 'error', message: targetIssue };
         const entryIssue = selectionEntryIssue(target);
@@ -1739,11 +2427,17 @@ const server = http.createServer(async (req, res) => {
         const needsInitialization = !hasUsableSession(target) || !hasCapturedTemplate(target);
         if (needsInitialization) return { type: 'init', profile: target };
         if (running.has(id)) return { type: 'started' };
+        if (inspectors.has(id) || openingInspectors.has(id)) {
+          await closeInspection(id);
+          if (running.has(id)) return { type: 'started' };
+        }
         start(target);
         return { type: 'started' };
       });
-      if (outcome.type === 'missing') return send(res, 404, {error:'找不到账号档案'});
-      if (outcome.type === 'error') return send(res, 400, {error: outcome.message});
+      if (outcome.type === 'missing') return send(res, 404, { error: '找不到账号档案' });
+      if (outcome.type === 'locked') return send(res, 423, { error: outcome.message });
+      if (outcome.type === 'conflict') return send(res, 409, { error: outcome.message });
+      if (outcome.type === 'error') return send(res, 400, { error: outcome.message });
       if (outcome.type === 'init') {
         const result = await openSelectionPage(outcome.profile);
         return send(res, 200, {
@@ -1753,11 +2447,211 @@ const server = http.createServer(async (req, res) => {
           ...result
         });
       }
-      return send(res, 200, {ok:true});
+      return send(res, 200, { ok: true });
     }
-    if (req.method === 'POST' && parts[3] === 'stop') { await stop(id); await closeInspection(id, { markRouteStopped: true }); return send(res, 200, {ok:true}); }
-    if (req.method === 'GET' && parts[3] === 'logs') return send(res, 200, {logs:logs(id)});
-    send(res, 404, {error:'未找到接口'});
-  } catch (e) { send(res, e && e.statusCode || 400, {error:e.message}); }
+    if (req.method === 'POST' && parts.length === 4 && parts[3] === 'stop') {
+      const stopRes = await stop(id);
+      await closeInspection(id, { markRouteStopped: true });
+      const rState = runnerStates.get(id);
+      let hasPending = Boolean(rState && (Number(rState.pendingCount || 0) > 0 || rState.selection === '提交待确认'));
+      if (!hasPending) {
+        try {
+          const lf = path.join(runtimeDir(profile), ledgerLib.DEFAULT_LEDGER_FILE);
+          if (fs.existsSync(lf)) {
+            const l = ledgerLib.createLedger({ fs, filePath: lf });
+            const accHash = accountHash(profile);
+            const legHash = legacyAccountHashFor(profile);
+            const info = l.inspect(accHash ? { accountHash: accHash, ...(legHash ? { legacyAccountHash: legHash } : {}) } : {});
+            if (info && info.pending && ((info.pending.pendingSelects && info.pending.pendingSelects.length) || (info.pending.pendingDrops && info.pending.pendingDrops.length))) {
+              hasPending = true;
+            }
+          }
+        } catch {}
+      }
+      if (stopRes && stopRes.stopped === false) {
+        return send(res, 409, { ok: false, stopped: false, hasPending, error: stopRes.error || '停止未确认，请重试。' });
+      }
+      return send(res, 200, { ok: true, stopped: true, hasPending });
+    }
+    if (req.method === 'GET' && parts.length === 4 && parts[3] === 'logs') return send(res, 200, { logs: logs(id) });
+    send(res, 404, { error: '未找到接口' });
+  } catch (e) {
+    const msg = e && e.message ? String(e.message) : String(e || '操作失败');
+    if ((e && e.code === 'DATA_CORRUPTED') || /profiles\.json\.bak|档案数据文件/.test(msg)) {
+      return send(res, 500, { error: msg, code: 'DATA_CORRUPTED' });
+    }
+    send(res, e && e.statusCode || 400, { error: msg });
+  }
 });
-server.listen(PORT, '127.0.0.1', () => console.log(`控制台已启动：http://127.0.0.1:${PORT}`));
+
+function openLocalBrowser(targetUrl) {
+  if (process.env.DASHBOARD_NO_BROWSER === '1') return;
+  const m = /^http:\/\/127\.0\.0\.1:(\d+)\/?$/.exec(String(targetUrl || ''));
+  const portNum = m ? Number(m[1]) : 0;
+  if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) return;
+  try {
+    const child = spawn('rundll32.exe', ['url.dll,FileProtocolHandler', targetUrl], {
+      detached: true, stdio: 'ignore', windowsHide: true
+    });
+    if (child && typeof child.on === 'function') {
+      child.on('error', () => {
+        try {
+          const fb = spawn('cmd.exe', ['/c', 'start', '', targetUrl], {
+            detached: true, stdio: 'ignore', windowsHide: true
+          });
+          if (fb && typeof fb.on === 'function') fb.on('error', () => {});
+          if (fb && typeof fb.unref === 'function') fb.unref();
+        } catch {}
+      });
+    }
+    if (child && typeof child.unref === 'function') child.unref();
+  } catch {}
+}
+function showLauncherErrorBox(message) {
+  if (process.env.DASHBOARD_LAUNCHER_GUI !== '1' || process.env.DASHBOARD_NO_BROWSER === '1') return;
+  const safeMsg = String(message || '').slice(0, 300);
+  try {
+    const child = spawn('powershell.exe', [
+      '-NoProfile', '-WindowStyle', 'Hidden', '-Command',
+      "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.MessageBox]::Show($env:DASHBOARD_ERR_MSG, 'Course dashboard') | Out-Null"
+    ], {
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+      env: { ...process.env, DASHBOARD_ERR_MSG: safeMsg }
+    });
+    if (child && typeof child.on === 'function') child.on('error', () => {});
+    if (child && typeof child.unref === 'function') child.unref();
+  } catch {}
+}
+if (typeof server.on === 'function') {
+  server.on('error', err => {
+    const msg = err && err.code === 'EADDRINUSE'
+      ? `端口 ${PORT} 已被占用。请先关闭已运行的控制台，或通过环境变量 DASHBOARD_PORT 指定其他端口后重试。`
+      : '控制台启动失败：' + (err && err.message || err);
+    console.error(msg);
+    showLauncherErrorBox(msg);
+    process.exit(1);
+  });
+}
+// 启动前通过原子锁 + HTTP 身份核验，避免同数据目录并发争用及崩溃后 PID 复用死锁。
+function probeExistingInstanceHttp(port) {
+  return new Promise(resolve => {
+    const req = http.get({
+      hostname: '127.0.0.1',
+      port,
+      path: '/api/runtime',
+      timeout: 300,
+      headers: { Host: '127.0.0.1:' + port }
+    }, res => {
+      if (res.statusCode !== 200) { res.resume(); return resolve(null); }
+      let raw = '';
+      res.setEncoding('utf8');
+      res.on('data', c => { raw += c; if (raw.length > 262144) { req.destroy(); resolve(null); } });
+      res.on('end', () => {
+        try {
+          const j = JSON.parse(raw);
+          resolve(j && j.instance ? j.instance : null);
+        } catch { resolve(null); }
+      });
+    });
+    req.on('timeout', () => { req.destroy(); resolve(null); });
+    req.on('error', () => resolve(null));
+  });
+}
+function tryAcquireInstanceLock() {
+  let fd;
+  try {
+    fd = fs.openSync(INSTANCE_LOCK_FILE, 'wx');
+    fs.writeFileSync(fd, JSON.stringify({
+      pid: process.pid,
+      port: 0,
+      state: 'starting',
+      dataFingerprint: DATA_FINGERPRINT,
+      startedAt: new Date().toISOString()
+    }), 'utf8');
+    instanceLockHeld = true;
+    return true;
+  } catch (err) {
+    if (err && err.code === 'EEXIST') return false;
+    return false;
+  } finally {
+    if (fd !== undefined) {
+      try { fs.closeSync(fd); } catch {}
+    }
+  }
+}
+(async () => {
+  let acquired = tryAcquireInstanceLock();
+  if (!acquired) {
+    let lockRec = null;
+    try { lockRec = JSON.parse(fs.readFileSync(INSTANCE_LOCK_FILE, 'utf8')); } catch {}
+    let instRec = null;
+    try { instRec = JSON.parse(fs.readFileSync(INSTANCE_FILE, 'utf8')); } catch {}
+    const prev = lockRec || instRec;
+    if (!prev) {
+      let recentLock = false;
+      try {
+        const st = fs.statSync(INSTANCE_LOCK_FILE);
+        recentLock = (Date.now() - st.mtimeMs) < 5000;
+      } catch {}
+      if (recentLock) {
+        const msg = '当前数据目录正在由另一实例启动中，请勿重复并发启动。';
+        console.error(msg);
+        showLauncherErrorBox(msg);
+        process.exit(1);
+      }
+    }
+    if (prev && prev.dataFingerprint === DATA_FINGERPRINT && prev.pid && prev.pid !== process.pid && isPidAlive(prev.pid)) {
+      const isStarting = prev.state === 'starting' || !prev.port || prev.port === 0;
+      const startedMs = prev.startedAt ? Date.parse(prev.startedAt) : 0;
+      if (isStarting && (!startedMs || (Date.now() - startedMs) < 15000)) {
+        const msg = `当前数据目录正在由另一实例（PID ${prev.pid}）启动中，请勿重复并发启动。`;
+        console.error(msg);
+        showLauncherErrorBox(msg);
+        process.exit(1);
+      }
+      const aliveInst = (Number.isInteger(prev.port) && prev.port >= 1 && prev.port <= 65535)
+        ? await probeExistingInstanceHttp(prev.port)
+        : null;
+      if (aliveInst && aliveInst.dataFingerprint === DATA_FINGERPRINT) {
+        const msg = `当前数据目录已被另一实例占用（端口 ${prev.port}，PID ${prev.pid}），已拒绝重复启动以防争用数据。`;
+        console.error(msg);
+        showLauncherErrorBox(msg);
+        process.exit(1);
+      }
+    }
+    // 崩溃残留或 PID 被无关进程复用：确认已无启动中/存活同指纹实例后安全接管锁
+    try { fs.unlinkSync(INSTANCE_LOCK_FILE); } catch {}
+    if (!tryAcquireInstanceLock()) {
+      const msg = '当前数据目录正在由另一实例启动中，已拒绝重复启动以防争用数据。';
+      console.error(msg);
+      showLauncherErrorBox(msg);
+      process.exit(1);
+    }
+  }
+  server.listen(PORT, '127.0.0.1', () => {
+    const addr = server.address();
+    const actualPort = (addr && typeof addr === 'object' && addr.port) ? addr.port : PORT;
+    try {
+      const info = {
+        pid: process.pid,
+        port: actualPort,
+        state: 'ready',
+        fingerprint: INSTANCE_FINGERPRINT,
+        dataFingerprint: DATA_FINGERPRINT,
+        version: APP_VERSION,
+        startedAt: new Date().toISOString()
+      };
+      writeJson(INSTANCE_FILE, info);
+      fs.writeFileSync(INSTANCE_LOCK_FILE, JSON.stringify(info), 'utf8');
+    } catch {}
+    const localUrl = `http://127.0.0.1:${actualPort}`;
+    console.log(`控制台已启动：${localUrl}`);
+    if (process.env.DASHBOARD_OPEN_ON_READY === '1') {
+      delete process.env.DASHBOARD_OPEN_ON_READY;
+      openLocalBrowser(localUrl);
+    }
+    scheduleSessionChecks();
+  });
+})();

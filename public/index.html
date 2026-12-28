@@ -1,0 +1,228 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>正方选课控制台</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<svg class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+  <defs>
+    <path id="plus" d="M12 5v14M5 12h14"/>
+    <path id="power" d="M12 2v10M6.5 5.5a9 9 0 1 0 11 0"/>
+    <path id="check" d="M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0ZM8 12l3 3 5-6"/>
+    <path id="list" d="m3 6 1.5 1.5L7 4.5M11 6h10M3 12l1.5 1.5L7 10.5M11 12h10M3 18l1.5 1.5L7 16.5M11 18h10"/>
+    <path id="user" d="M16 7a4 4 0 1 1-8 0 4 4 0 1 1 8 0ZM4 21v-2a5 5 0 0 1 5-5h6a5 5 0 0 1 5 5v2"/>
+    <path id="report" d="M9 4H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2h-3M9 3a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v3H9ZM8 11h8M8 16h5"/>
+    <path id="play" fill="currentColor" d="M6 4.8Q6 3 7.7 4l12 7q1.7 1 0 2l-12 7Q6 21 6 19.2Z"/>
+    <path id="stop-icon" fill="currentColor" d="M6 6h12v12H6Z"/>
+    <path id="clock" d="M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0ZM12 6v6l4 2"/>
+    <path id="refresh" d="M20 5v5h-5M4 19v-5h5M20 10a8.2 8.2 0 0 0-15-2M4 14a8.2 8.2 0 0 0 15 2"/>
+    <path id="save-icon" d="M4 3h12l5 5v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V4a1 1 0 0 1 1-1ZM8 3v6h7V3M8 21v-7h8v7"/>
+    <path id="chart" d="M5 19v-6m7 6V4m7 15V9" stroke-width="3.4"/>
+    <path id="target" d="M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0ZM17 12a5 5 0 1 1-10 0 5 5 0 1 1 10 0ZM12 12h.01"/>
+    <path id="id-card" d="M4 5h16q2 0 2 2v10q0 2-2 2H4q-2 0-2-2V7q0-2 2-2ZM10 10a1.5 1.5 0 1 1-3 0 1.5 1.5 0 1 1 3 0ZM6 15q2.5-3 5 0M15 10h3m-3 4h2"/>
+    <path id="alert" d="M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0ZM12 8v5m0 3h.01"/>
+  </defs>
+</svg>
+<div class="ambient-background" aria-hidden="true"><div class="ambient-grid"></div><div class="ambient-orb orb-a"></div><div class="ambient-orb orb-b"></div><div class="ambient-orb orb-c"></div></div>
+<main>
+  <header>
+    <div class="brand" aria-hidden="true">
+      <svg class="icon" viewBox="0 0 32 32"><path d="m2 12 14-7 14 7-14 7zM7 15v8q9 7 18 0v-8M30 12v9"/></svg>
+    </div>
+    <div class="header-title-wrap">
+      <h1>正方选课控制台</h1><span class="system-mark">v1.5.0 · 基于正方系统</span>
+      <p class="note">仅在本机运行 · 每个档案的登录会话、配置与日志均独立保存 · 个人非商业自用。</p>
+    </div>
+    <svg class="campus" viewBox="0 0 380 100" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true">
+      <defs>
+        <g id="wing">
+          <path fill="#ecf5ff" d="M0 94V59h85v35"/>
+          <path fill="#c8dffc" d="M-3 59l10-9h78v9z"/>
+          <path d="M9 94V67h7v27m9 0V67h7v27m9 0V67h7v27m9 0V67h7v27"/>
+        </g>
+        <g id="tree">
+          <path fill="#dbeaff" d="M0 84C-24 84-9 44 0 44S24 84 0 84Z"/>
+          <path d="M0 94V63m0 8 5-5m-5 11-6-5"/>
+        </g>
+      </defs>
+      <path stroke="#b5d3f8" d="M17 49h45m-38 0a7 7 0 0 1 7-7 10 10 0 0 1 19-1 8 8 0 0 1 8 8m210-17h41m-34 0a5 5 0 0 1 6-5 8 8 0 0 1 16 0 5 5 0 0 1 6 5"/>
+      <path d="M99 25q5-1 8 4 2-6 7-7m6 12q4-1 6 3 2-5 6-5m91-18q5-1 8 4 2-6 7-7"/>
+      <use href="#wing" x="71"/><use href="#wing" transform="translate(289) scale(-1 1)"/>
+      <path fill="#eaf3ff" d="M162 52V24h36v28M156 94V57h48v37"/>
+      <path fill="#bdd9fb" d="M158 24 180 9l22 15ZM148 57l32-17 32 17Z"/>
+      <circle cx="180" cy="32" r="6"/><path d="M180 28v4l3 1m-18 61V63h30v31m-20 0V77a5 5 0 0 1 10 0v17M180 9V2"/>
+      <use href="#tree" x="74"/><use href="#tree" x="288"/>
+      <path fill="#d7e9ff" d="M30 94a9 9 0 0 1 11-9 13 13 0 0 1 25 2 8 8 0 0 1 11 7m212 0a10 10 0 0 1 14-9 13 13 0 0 1 25 0 9 9 0 0 1 12 9"/>
+      <path d="M4 94h351m5 0h12"/>
+    </svg>
+  </header>
+  <div class="warn">
+    <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 3.5 5v6q0 7 8.5 11 8.5-4 8.5-11V5ZM12 8v4m0 4h.01"/></svg>
+    <div class="warn-text">仅限本人账号非商业自用，禁止代操作。<strong>干跑仍会联网；实跑可能提交真实选课；授权换课可能导致原课永久丢失；停止无法撤回已发请求。</strong> · <a href="/docs/first-read" target="_blank" rel="noopener">首次阅读</a> · <a href="/docs/manual" target="_blank" rel="noopener">使用说明</a> · <a href="/docs/license" target="_blank" rel="noopener">许可</a> · <a href="/docs/disclaimer" target="_blank" rel="noopener">免责声明</a></div>
+  </div>
+  <div id="safety-notice" class="safety-banner" role="alert" hidden></div>
+  <div id="verification-notice" role="alert" hidden></div>
+  <div class="toolbar">
+    <div class="tools">
+      <div class="group checks">
+        <button class="secondary" id="verification-notify" type="button" hidden>开启验证提醒</button>
+        <button class="secondary" type="button" data-action="precheck-all"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#list"/></svg>批量预检</button>
+        <button class="secondary" type="button" data-action="show-readiness-report"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#report"/></svg>开抢前检查报告</button>
+      </div>
+      <button class="add" type="button" data-action="add-profile"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#plus"/></svg>新增账号档案</button>
+    </div>
+    <div class="tools">
+      <div class="group settings">
+        <label><input id="global-dry-run" type="checkbox" checked> 总启动采用干跑</label>
+        <label>启动间隔 <input id="global-start-gap" type="number" min="0.5" max="60" step="0.5" value="2"> 秒</label>
+      </div>
+      <div class="group">
+        <button type="button" data-action="execution-plan" data-scope="all"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#play"/></svg>总启动</button>
+        <button class="tonal" type="button" data-action="execution-plan" data-scope="ready">只启动已准备账户</button>
+        <button class="secondary" type="button" id="btn-stop-all" data-action="stop-all"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#stop-icon"/></svg>全部停止</button>
+      </div>
+      <button class="danger" type="button" data-action="shutdown"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#power"/></svg>结束全部运行并关闭控制台</button>
+    </div>
+  </div>
+  <div id="overview" class="overview">正在读取开抢准备状态…</div>
+  <div class="card" id="schedule-card">
+    <div class="heading">
+      <h2><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#clock"/></svg>定时开抢</h2>
+      <small id="schedule-status">正在读取定时状态…</small>
+    </div>
+    <div class="schedule-body">
+      <div class="switches">
+        <label><input id="schedule-enabled" type="checkbox"><span>启用定时开抢<small>到点自动按所选范围启动，只执行一次</small></span></label>
+        <label><input id="schedule-dry-run" type="checkbox"><span>定时启动采用干跑<small>只监控，不提交选课</small></span></label>
+        <label><input id="schedule-keep-alive" type="checkbox"><span>等待期间联网保活<small>可选，启用后立即访问教务页面，随后每 10 分钟访问一次</small></span></label>
+      </div>
+      <div class="row">
+        <div><label for="schedule-date">开抢日期（可选，留空为旧模式）</label><input id="schedule-date" type="date"></div>
+        <div><label for="schedule-at">开抢时间（24 小时制）</label><input id="schedule-at" type="time"></div>
+        <div><label for="schedule-lead">提前启动（分钟）</label><input id="schedule-lead" type="number" min="0" max="120" step="1"></div>
+        <div><label for="schedule-gap">账户启动间隔（秒）</label><input id="schedule-gap" type="number" min="0.5" max="60" step="0.5"></div>
+        <div class="wide"><label for="schedule-mode">启动范围</label><select id="schedule-mode"><option value="all">全部有效档案（同“总启动”）</option><option value="ready">只启动已准备账户</option><option value="selected">仅启动指定档案</option></select><div id="schedule-selected-profiles" class="check-chips" hidden></div></div>
+      </div>
+    </div>
+    <details class="advanced mt-14" data-panel="schedule-advanced">
+      <summary>高级时间窗：最早允许提交与最晚停止时刻（可选）</summary>
+      <div class="mini-grid">
+        <div><label for="schedule-earliest">最早允许提交（ISO 或本地时间）</label><input id="schedule-earliest" type="datetime-local"></div>
+        <div><label for="schedule-stop">最晚停止时刻（可选）</label><input id="schedule-stop" type="datetime-local"></div>
+      </div>
+      <small>设置后将透传至执行引擎；准备期内仅只读查询，超过最晚停止时刻不再发起提交。</small>
+    </details>
+    <details class="advanced mt-10" data-panel="schedule-batches">
+      <summary>多批次定时队列（可选，默认折叠）</summary>
+      <div class="mini-grid">
+        <div><label for="batch-name">批次名称</label><input id="batch-name" placeholder="例如：第二轮通识课"></div>
+        <div><label for="batch-date">批次日期</label><input id="batch-date" type="date"></div>
+        <div><label for="batch-at">开抢时间</label><input id="batch-at" type="time" value="09:40"></div>
+        <div><label for="batch-lead">提前分钟</label><input id="batch-lead" type="number" min="0" max="120" value="5"></div>
+      </div>
+      <div class="actions actions-wrap mt-10-top">
+        <label><input id="batch-dry-run" type="checkbox" checked> 批次采用干跑</label>
+        <button class="secondary" type="button" data-action="create-schedule-batch">新增批次（共用上方启动范围、间隔与高级时间窗）</button>
+      </div>
+      <div id="batch-preview" class="schedule-preview" aria-live="polite"></div>
+      <div id="schedule-batches-list" class="mini-list"></div>
+    </details>
+    <div id="schedule-preview" class="schedule-preview" aria-live="polite"></div>
+    <div class="schedule-foot">
+      <small>默认仅保留本地登录状态，等待期间不主动访问教务系统。定时实跑会接管正在干跑或等待干跑的档案，使用已保存的目标。未设最早提交下限时，提前启动后即可提交。</small>
+      <div class="actions">
+        <button type="button" data-action="save-schedule"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#save-icon"/></svg>保存定时</button>
+        <button id="schedule-disable-btn" class="secondary" hidden disabled type="button" data-action="disable-schedule">停用定时</button>
+      </div>
+    </div>
+  </div>
+  <div class="card profiles-toolbar" id="profiles-toolbar" hidden>
+    <div class="profiles-toolbar-top">
+      <input id="profile-search" type="search" aria-label="搜索账号档案" placeholder="搜索档案名称、教务账号或教学班 ID…">
+      <div class="profiles-toolbar-actions">
+        <button type="button" class="secondary" id="btn-expand-all">全部展开</button>
+        <button type="button" class="secondary" id="btn-collapse-all">全部折叠</button>
+      </div>
+    </div>
+    <div class="profiles-toolbar-filters">
+      <div class="filter-chips" id="profile-filter-chips" role="group" aria-label="按状态筛选账号">
+        <span class="filter-indicator" aria-hidden="true"></span>
+        <button type="button" class="filter-chip active" data-profile-filter="all">全部 <span data-filter-count="all">0</span></button>
+        <button type="button" class="filter-chip" data-profile-filter="running">运行中 <span data-filter-count="running">0</span></button>
+        <button type="button" class="filter-chip" data-profile-filter="ready">可启动 <span data-filter-count="ready">0</span></button>
+        <button type="button" class="filter-chip" data-profile-filter="unready">未就绪 <span data-filter-count="unready">0</span></button>
+        <button type="button" class="filter-chip" data-profile-filter="issue">异常/保护 <span data-filter-count="issue">0</span></button>
+      </div>
+      <small id="profiles-filter-count"></small>
+    </div>
+  </div>
+  <div id="profiles"></div>
+  <div id="profiles-filter-empty" class="card profiles-empty" hidden>没有符合当前筛选条件的账号档案。</div>
+  <details class="card" id="groups-panel">
+    <summary>账号分组与批量操作（默认折叠）</summary>
+    <div class="actions actions-wrap mt-12-top">
+      <input id="new-group-name" class="group-name-input" placeholder="新建分组名称">
+      <button class="secondary" type="button" data-action="create-group">创建分组（勾选下方档案）</button>
+    </div>
+    <div id="group-member-picker" class="check-chips mt-8-top"></div>
+    <div id="groups-list" class="mini-list"></div>
+  </details>
+  <details class="card" id="notify-panel">
+    <summary>通知与 Webhook 配置（默认关闭、默认不外发）</summary>
+    <div class="mini-grid">
+      <label><input id="notify-enabled" type="checkbox"> 启用通知记录</label>
+      <label><input id="notify-webhook-enabled" type="checkbox"> 启用 Webhook 外发（默认关闭）</label>
+      <label><input id="notify-beep" type="checkbox" checked> 控制台提示音（beep）</label>
+      <label><input id="notify-redact" type="checkbox" checked> 敏感信息自动脱敏</label>
+      <div class="wide"><label for="notify-webhook">Webhook 地址（留空保留已保存地址，输入新地址则替换；仅勾选外发后才异步发送）</label><input id="notify-webhook" type="url" placeholder="https://example.com/webhook"></div>
+      <div class="wide"><small id="notify-webhook-status">当前未配置 Webhook 地址（默认不外发）。</small></div>
+      <div><label for="notify-dedup">重复事件去重（秒）</label><input id="notify-dedup" type="number" min="0" max="3600" value="60"></div>
+      <div><label for="notify-timeout">请求超时（毫秒）</label><input id="notify-timeout" type="number" min="200" max="5000" value="3000"></div>
+    </div>
+    <div class="actions mt-12-top">
+      <button class="secondary" type="button" data-action="save-notify-config">保存通知设置</button>
+      <button class="secondary" type="button" id="btn-clear-webhook" data-action="clear-webhook" hidden>清除已保存 Webhook</button>
+      <small>更改仅对下次启动的任务生效，不影响已在运行的任务。</small>
+    </div>
+  </details>
+  <details class="card" id="monitor-panel">
+    <summary>实时运行监控中心（复用现有状态轮询，零额外教务请求）</summary>
+    <div class="actions my-10">
+      <label><input type="checkbox" id="monitor-only-issue"> 只看异常</label>
+      <label><input type="checkbox" id="monitor-only-incomplete"> 只看未完成</label>
+      <small id="monitor-summary">等待状态更新…</small>
+    </div>
+    <div class="table-scroll">
+      <table class="report-table" id="monitor-table">
+        <thead><tr><th>账号</th><th>目标</th><th>阶段</th><th>最后更新</th><th>耗时</th><th>异常原因</th><th>操作</th></tr></thead>
+        <tbody id="monitor-tbody"></tbody>
+      </table>
+    </div>
+  </details>
+  <details class="card" id="tools-panel">
+    <summary>批量干跑、登录检查与环境诊断（默认折叠）</summary>
+    <div class="actions actions-wrap mt-12-top">
+      <button class="secondary" type="button" data-action="check-login-all"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#user"/></svg>检查全部登录</button>
+      <button class="tonal" type="button" data-action="set-all-dry-run" data-dry-run="true">全部开启干跑</button>
+      <button class="secondary" type="button" data-action="set-all-dry-run" data-dry-run="false">全部取消干跑</button>
+      <button class="secondary" type="button" data-action="show-diagnostics">环境诊断</button>
+    </div>
+    <small class="block-hint mt-8-top">批量预检已自动同步登录检查状态；仅在排查登录或本机环境时使用上述辅助工具。</small>
+  </details>
+  <details class="card" id="legal-panel">
+    <summary>许可、免责声明、隐私与数据清理说明（v1.5.0）</summary>
+    <div class="legal-notes">
+      <p><strong>核心风险提醒：</strong>① 干跑与预检仍会联网访问教务系统；② 实跑可真实提交选课；③ 授权换课可能先退原课且补选失败无法恢复原课；④ 停止、关闭或超时均无法撤回已发出的请求。</p>
+      <p><strong>隐私与明文说明：</strong>保存的密码、登录会话（<code>state.json</code>）、Webhook 地址及相关 <code>.bak</code> 备份可能以本机明文保存。账号遮挡和 DPAPI 可用性提示均不代表已加密，推荐留空密码手动登录。切勿分享使用过的程序目录、备份、截图或原始日志。</p>
+      <p><strong>随附文档位置（解压目录根下，点击可在本机查看）：</strong><a href="/docs/first-read" target="_blank" rel="noopener">首次使用请先阅读.txt</a>、<a href="/docs/readme" target="_blank" rel="noopener">README.md</a>、<a href="/docs/manual" target="_blank" rel="noopener">使用说明.md</a>、<a href="/docs/license" target="_blank" rel="noopener">LICENSE</a>（个人非商业专有许可，保留既有 MIT 与法定权利）、<a href="/docs/disclaimer" target="_blank" rel="noopener">DISCLAIMER.md</a>（免责声明）、<a href="/docs/third-party" target="_blank" rel="noopener">THIRD_PARTY_NOTICES.md</a>（第三方声明）。</p>
+      <p><strong>安全退出与清理：</strong>停用主定时 → 逐一取消独立批次 → 全部停止 → 到教务系统核实最终课表 → 点击“结束全部运行并关闭控制台”。移除数据前请确认已留存必要对账凭证。</p>
+    </div>
+  </details>
+</main>
+<div id="report-host"></div>
+<div id="toast-host" aria-live="polite" aria-atomic="true"></div>
+
+<script src="/app.js"></script></body></html>
