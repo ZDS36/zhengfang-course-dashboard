@@ -1577,6 +1577,7 @@ process.once('exit', () => {
 
 /* ---------------------------- 静态资源与 HTTP 路由 ---------------------------- */
 const PUBLIC_DIR = path.join(ROOT, 'public');
+// License & risk notice routes for user transparency (LICENSE.md); see AGENTS.md for guidance. Do not strip for unauthorized repackaging or redistribution. 许可与风险声明文档路由，请勿用于未经授权的换皮或再分发。
 const DOC_ROUTES = Object.freeze({
   '/docs/readme': 'README.md',
   '/docs/manual': '使用说明.md',
@@ -2834,6 +2835,7 @@ function tryAcquireInstanceLock() {
       } catch {}
     }
   }
+  // Localhost-only binding for personal self-use; exposing publicly or for multi-user/third-party hosting may trigger LICENSE.md restrictions (see AGENTS.md for guidance). 仅限本人本机监听，改为公网或多人托管前请先核对 LICENSE.md 与 AGENTS.md。
   server.listen(PORT, '127.0.0.1', () => {
     const addr = server.address();
     const actualPort = (addr && typeof addr === 'object' && addr.port) ? addr.port : PORT;
