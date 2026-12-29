@@ -8,8 +8,8 @@ const { spawn, execFile } = require('child_process');
 
 const ROOT = __dirname;
 const APP_VERSION = (() => {
-  try { return String(JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).version || '1.5.1'); }
-  catch { return '1.5.1'; }
+  try { return String(JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).version || '1.5.2'); }
+  catch { return '1.5.2'; }
 })();
 const PROFILES = process.env.DASHBOARD_PROFILES ? path.resolve(process.env.DASHBOARD_PROFILES) : path.join(ROOT, 'profiles');
 const ENGINE = path.join(ROOT, 'engine');
@@ -82,18 +82,11 @@ function getCachedRuntimeConfigHash(profile, memo) {
   return hash;
 }
 function legacyAccountHashFor(profile) {
-  return ledgerLib.computeLegacyAccountHash(
-    profile && profile.base,
-    profile && profile.loginUsername,
-    siteOrigin(profile)
-  );
+  const list = profileDomain.legacyAccountHashesFor(profile);
+  return list.length ? list[0] : '';
 }
-function ledgerFilterFor(profile) {
-  const accHash = accountHash(profile);
-  const legHash = accHash ? legacyAccountHashFor(profile) : '';
-  return legHash && legHash !== accHash
-    ? { accountHash: accHash, legacyAccountHash: legHash }
-    : { accountHash: accHash };
+function ledgerFilterFor(profile, memo) {
+  return profileDomain.ledgerFilterFor(profile, memo);
 }
 const cachedInstanceInfo = {
   app: 'zhengfang-course-dashboard',
@@ -118,23 +111,40 @@ const profilePrecheckRunning = new Set();
 
 const LOCAL_ORIGINS = [`http://127.0.0.1:${PORT}`, `http://localhost:${PORT}`];
 const LOCAL_HOSTS = LOCAL_ORIGINS.map(origin => new URL(origin).host);
-function countPendingAcrossProfiles() {
-  let count = 0;
+function inspectStopLedgerFlags(profile) {
+  const flags = { hasPending: false, ledgerCorrupted: false, ledgerUnreadable: false, hasUnattributedPending: false, hasOtherPending: false };
+  const r = runnerStates.get(profile && profile.id);
+  if (r && (Number(r.pendingCount || 0) > 0 || r.selection === '提交待确认')) flags.hasPending = true;
+  if (!profile) return flags;
   try {
-    const profs = listProfiles();
-    for (const p of profs) {
-      const r = runnerStates.get(p.id);
-      if (r && (Number(r.pendingCount || 0) > 0 || r.selection === '提交待确认')) { count++; continue; }
-      const lf = path.join(runtimeDir(p), ledgerLib.DEFAULT_LEDGER_FILE);
-      if (!fs.existsSync(lf)) continue;
-      const l = ledgerLib.createLedger({ fs, filePath: lf });
-      const info = l.inspect(ledgerFilterFor(p));
-      if (info && info.pending && ((info.pending.pendingSelects && info.pending.pendingSelects.length) || (info.pending.pendingDrops && info.pending.pendingDrops.length))) {
-        count++;
-      }
+    const lf = path.join(runtimeDir(profile), ledgerLib.DEFAULT_LEDGER_FILE);
+    const info = ledgerLib.createLedger({ fs, filePath: lf }).inspect(ledgerFilterFor(profile));
+    if (info.status === 'corrupted') flags.ledgerCorrupted = true;
+    else if (info.status === 'io_error') flags.ledgerUnreadable = true;
+    const p = info.pending;
+    if (p) {
+      if ((p.pendingSelects && p.pendingSelects.length) || (p.pendingDrops && p.pendingDrops.length)) flags.hasPending = true;
+      if (p.unattributedPending && p.unattributedPending.length) flags.hasUnattributedPending = true;
+      if (p.otherPending && p.otherPending.length) flags.hasOtherPending = true;
     }
-  } catch {}
-  return count;
+  } catch { flags.ledgerUnreadable = true; }
+  return flags;
+}
+function summarizeLedgerStatusAcrossProfiles(profilesOverride) {
+  const sum = { pendingProfilesCount: 0, corruptedProfilesCount: 0, unreadableProfilesCount: 0, unattributedProfilesCount: 0 };
+  let profs = Array.isArray(profilesOverride) ? profilesOverride : [];
+  if (!Array.isArray(profilesOverride)) { try { profs = listProfiles(); } catch { return { ...sum, unreadableProfilesCount: 1 }; } }
+  for (const p of profs) {
+    const f = inspectStopLedgerFlags(p);
+    if (f.hasPending) sum.pendingProfilesCount++;
+    if (f.ledgerCorrupted) sum.corruptedProfilesCount++;
+    if (f.ledgerUnreadable) sum.unreadableProfilesCount++;
+    if (f.hasUnattributedPending || f.hasOtherPending) sum.unattributedProfilesCount++;
+  }
+  return sum;
+}
+function countPendingAcrossProfiles() {
+  return summarizeLedgerStatusAcrossProfiles().pendingProfilesCount;
 }
 function getLocalOrigins() {
   return LOCAL_ORIGINS;
@@ -210,9 +220,10 @@ function readFileStatAndJson(file) {
   }
   let st;
   try { st = fs.statSync(file, { throwIfNoEntry: false }); }
-  catch {
+  catch (err) {
     jsonFileCache.delete(resolved);
-    return { exists: false, valid: false, data: null, mtimeMs: 0 };
+    if (err && err.code === 'ENOENT') return { exists: false, valid: false, data: null, mtimeMs: 0 };
+    return { exists: true, valid: false, errorCode: err && err.code ? String(err.code) : 'IO_ERROR', data: null, mtimeMs: 0 };
   }
   if (!st) {
     jsonFileCache.delete(resolved);
@@ -269,7 +280,20 @@ function writeJson(file, value) {
     try { fs.fsyncSync(fd); } catch {}
     fs.closeSync(fd); fd = undefined;
     if (fs.existsSync(file)) { try { fs.copyFileSync(file, file + '.bak'); } catch {} }
-    fs.renameSync(tmp, file);
+    let renamed = false;
+    let lastRenameErr = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try { fs.renameSync(tmp, file); renamed = true; break; }
+      catch (renameErr) {
+        lastRenameErr = renameErr;
+        const code = renameErr && renameErr.code;
+        if (code !== 'EPERM' && code !== 'EBUSY' && code !== 'EACCES') break;
+        if (attempt < 2 && typeof Atomics !== 'undefined' && typeof SharedArrayBuffer !== 'undefined') {
+          try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15 * (attempt + 1)); } catch {}
+        }
+      }
+    }
+    if (!renamed) throw lastRenameErr || new Error('原子写入替换失败');
     invalidateJsonCache(file);
   } catch (error) {
     try { if (fd !== undefined) fs.closeSync(fd); } catch {}
@@ -296,11 +320,8 @@ function replaceFileSync(temp, target) {
     }
   }
   if (!renamed) {
-    try {
-      fs.copyFileSync(temp, target);
-    } finally {
-      try { fs.unlinkSync(temp); } catch {}
-    }
+    try { fs.unlinkSync(temp); } catch {}
+    throw lastErr || new Error('原子写入替换失败');
   }
   invalidateJsonCache(target);
 }
@@ -656,51 +677,68 @@ function invalidateLedgerSafetyCache(profileIdOrFile) {
   }
 }
 function inspectProfileLedgerSafety(profile, opts) {
-  if (!profile) return { ok: true, status: 'missing', pendingDrops: 0, corruptedCount: 0, error: '' };
+  if (!profile) return { ok: true, status: 'missing', pendingDrops: 0, corruptedCount: 0, unattributedPending: 0, otherPending: 0, error: '' };
   try {
     const lf = path.join(runtimeDir(profile), ledgerLib.DEFAULT_LEDGER_FILE);
     const filter = ledgerFilterFor(profile);
-    const accHash = filter.accountHash;
-    const legHash = filter.legacyAccountHash || '';
-    const cacheKey = normalizeCachePath(lf) + '|' + accHash + '|' + legHash;
+    const legSig = Array.isArray(filter.legacyAccountHashes) ? filter.legacyAccountHashes.join(',') : (filter.legacyAccountHash || '');
+    const cacheKey = [normalizeCachePath(lf), filter.accountHash, legSig, filter.origin || '', filter.originChanged ? 1 : 0, filter.accountSwitched ? 1 : 0].join('|');
     const nowMs = Date.now();
     const useTtl = Boolean(opts && opts.useTtl);
     const cached = ledgerSafetyCache.get(cacheKey);
-    if (useTtl && cached && (nowMs - cached.checkedAt) < LEDGER_STAT_TTL_MS) {
-      return cached.value;
-    }
-    let statKey = 'missing';
+    let statKey = '';
     if (typeof fs.statSync === 'function') {
-      let st;
-      try { st = fs.statSync(lf, { throwIfNoEntry: false }); } catch { st = null; }
+      let st = null;
+      try {
+        st = fs.statSync(lf, { throwIfNoEntry: false });
+        if (st && typeof st.isDirectory === 'function' && st.isDirectory()) {
+          return { ok: false, status: 'io_error', pendingDrops: 0, corruptedCount: 0, unattributedPending: 0, otherPending: 0, error: '提交台账路径异常（为目录），已暂停该账号并保留原状', corruptedLines: [] };
+        }
+      } catch (statErr) {
+        if (!statErr || statErr.code !== 'ENOENT') {
+          return { ok: false, status: 'io_error', pendingDrops: 0, corruptedCount: 0, unattributedPending: 0, otherPending: 0, error: '提交台账状态检查失败（' + (statErr && statErr.code || 'IO_ERROR') + '），已暂停该账号并保留原文件', corruptedLines: [] };
+        }
+      }
       statKey = st ? `${st.mtimeMs}:${st.ctimeMs}:${st.size}:${st.ino || 0}` : 'missing';
-      if (cached && cached.key === statKey) {
-        cached.checkedAt = nowMs;
+      if (useTtl && cached && cached.key === statKey && cached.value && cached.value.status !== 'io_error' && (nowMs - cached.checkedAt) < LEDGER_STAT_TTL_MS) {
         return cached.value;
       }
     }
     let value;
     if (statKey === 'missing') {
-      value = { ok: true, status: 'missing', pendingDrops: 0, corruptedCount: 0, error: '', corruptedLines: [] };
+      value = { ok: true, status: 'missing', pendingDrops: 0, corruptedCount: 0, unattributedPending: 0, otherPending: 0, error: '', corruptedLines: [] };
     } else {
-      const l = ledgerLib.createLedger({ fs, filePath: lf });
-      const info = l.inspect(filter);
-      const pendingDrops = info.pending && Array.isArray(info.pending.pendingDrops) ? info.pending.pendingDrops.length : 0;
-      const blocked = !info.ok || pendingDrops > 0;
+      const info = ledgerLib.createLedger({ fs, filePath: lf }).inspect(filter);
+      if (statKey && statKey !== 'missing' && info.status === 'missing') {
+        let reSt = null;
+        try { reSt = fs.statSync(lf, { throwIfNoEntry: false }); }
+        catch (reErr) { if (!reErr || reErr.code !== 'ENOENT') return { ok: false, status: 'io_error', pendingDrops: 0, corruptedCount: 0, unattributedPending: 0, otherPending: 0, error: '提交台账状态复检失败，已暂停该账号', corruptedLines: [] }; }
+        if (reSt) return { ok: false, status: 'io_error', pendingDrops: 0, corruptedCount: 0, unattributedPending: 0, otherPending: 0, error: '提交台账读取竞态异常，已暂停该账号并保留原文件', corruptedLines: [] };
+        return { ok: true, status: 'missing', pendingDrops: 0, corruptedCount: 0, unattributedPending: 0, otherPending: 0, error: '', corruptedLines: [] };
+      }
+      const p = info.pending || {};
+      const pendingDrops = Array.isArray(p.pendingDrops) ? p.pendingDrops.length : 0;
+      const unattributedPending = Array.isArray(p.unattributedPending) ? p.unattributedPending.length : 0;
+      const otherPending = Array.isArray(p.otherPending) ? p.otherPending.length : 0;
+      const blocked = !info.ok || pendingDrops > 0 || unattributedPending > 0 || otherPending > 0;
       let reason = '';
       if (info.status === 'corrupted') reason = `提交台账损坏（${info.corruptedLines.length} 行异常），已暂停该账号并保留原文件`;
       else if (info.status === 'io_error') reason = info.error || '提交台账读取失败，已暂停该账号';
       else if (pendingDrops > 0) reason = `存在 ${pendingDrops} 条结果未知的退课记录，已暂停该账号`;
-      value = { ok: !blocked, status: info.status, pendingDrops, corruptedCount: info.corruptedLines ? info.corruptedLines.length : 0, error: reason, corruptedLines: info.corruptedLines || [] };
+      else if (unattributedPending > 0) reason = `存在 ${unattributedPending} 条无账号标识的待核实记录（归属待核实），已暂停该账号`;
+      else if (otherPending > 0) reason = `当前目录存在 ${otherPending} 条其他或未验证归属身份的待核实记录，已暂停该账号`;
+      value = { ok: !blocked, status: info.status, pendingDrops, unattributedPending, otherPending, corruptedCount: info.corruptedLines ? info.corruptedLines.length : 0, error: reason, corruptedLines: info.corruptedLines || [] };
     }
-    if (ledgerSafetyCache.size >= JSON_FILE_CACHE_MAX) {
-      const firstKey = ledgerSafetyCache.keys().next().value;
-      if (firstKey !== undefined) ledgerSafetyCache.delete(firstKey);
+    if (value.status !== 'io_error') {
+      if (ledgerSafetyCache.size >= JSON_FILE_CACHE_MAX) {
+        const firstKey = ledgerSafetyCache.keys().next().value;
+        if (firstKey !== undefined) ledgerSafetyCache.delete(firstKey);
+      }
+      ledgerSafetyCache.set(cacheKey, { key: statKey, value, checkedAt: nowMs });
     }
-    ledgerSafetyCache.set(cacheKey, { key: statKey, value, checkedAt: nowMs });
     return value;
   } catch (err) {
-    return { ok: false, status: 'io_error', pendingDrops: 0, corruptedCount: 0, error: '无法检查提交台账状态，已暂停该账号', corruptedLines: [] };
+    return { ok: false, status: 'io_error', pendingDrops: 0, corruptedCount: 0, unattributedPending: 0, otherPending: 0, error: '无法检查提交台账状态，已暂停该账号', corruptedLines: [] };
   }
 }
 let cachedSafetySnapshot = null;
@@ -722,7 +760,10 @@ function buildSafetySnapshot(profilesOverride, opts) {
   const ledgerIssues = [];
   let profs = Array.isArray(profilesOverride) ? profilesOverride : [];
   if (!Array.isArray(profilesOverride)) {
-    try { profs = listProfiles(); } catch {}
+    try { profs = listProfiles(); }
+    catch (err) {
+      ledgerIssues.push({ id: '__profiles__', name: 'profiles.json', status: 'io_error', pendingDrops: 0, corruptedCount: 1, message: '无法读取档案数据：' + (err && err.message || err) });
+    }
   }
   for (const p of profs) {
     const info = inspectProfileLedgerSafety(p, opts);
@@ -753,11 +794,16 @@ function buildSafetySnapshot(profilesOverride, opts) {
   }
   return snap;
 }
-function backupCorruptedFile(file) {
+function backupCorruptedFile(file, tag = 'corrupt') {
   const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-  const backupPath = `${file}.corrupt-${stamp}-${crypto.randomBytes(2).toString('hex')}.bak`;
-  if (fs.existsSync(file)) fs.copyFileSync(file, backupPath);
-  return backupPath;
+  const backupPath = `${file}.${tag}-${stamp}-${crypto.randomBytes(2).toString('hex')}.bak`;
+  try {
+    fs.copyFileSync(file, backupPath);
+    return backupPath;
+  } catch (err) {
+    if (err && err.code === 'ENOENT') return '';
+    throw Object.assign(new Error('备份原文件失败（' + (err && err.code || 'IO_ERROR') + '），已中止覆盖以保留原件'), { statusCode: 500 });
+  }
 }
 function persistProtectionSnapshot() {
   if (safetyState.protection) {
@@ -1064,7 +1110,7 @@ function eligibilityCheck(profile, readyOnly, memo) {
   }
   const hold = getHold(profile);
   if (hold) return { ok: false, reason: holdLabel(hold), configKey: key };
-  const ledgerSafety = inspectProfileLedgerSafety(profile, { useTtl: true });
+  const ledgerSafety = inspectProfileLedgerSafety(profile);
   if (!ledgerSafety.ok) return { ok: false, reason: ledgerSafety.error, configKey: key };
   if (inspectors.get(profile.id)?.verifying || running.get(profile.id)?.runner.verifying) {
     return { ok: false, reason: '等待人工验证', configKey: key };
@@ -1291,19 +1337,22 @@ function start(profile, dryRunOverride, report = () => {}) {
     if (isAccountOnlyHold(event.restriction) && getHold(profile)) return;
     if (event.restriction) { pauseRestricted(profile, event.restriction, child); return; }
     if (getHold(profile)) return;
+    if (Number.isInteger(event.pendingCount) && event.pendingCount >= 0) child.runner.pendingCount = event.pendingCount;
+    if (event.selection === '提交待确认') child.runner.selection = event.selection;
+    if (child.stopping) return;
     if (typeof event.verifying === 'boolean') child.runner.verifying = event.verifying;
     if (event.phase) child.runner.phase = event.phase;
     if (event.selection) child.runner.selection = event.selection;
     if (event.lastUpdatedAt) child.runner.lastUpdatedAt = event.lastUpdatedAt;
     if (event.lastLatencyMs !== undefined) child.runner.lastLatencyMs = event.lastLatencyMs;
     if (typeof event.lastError === 'string') child.runner.lastError = event.lastError;
-    if (typeof event.pendingCount === 'number') child.runner.pendingCount = event.pendingCount;
     child.report(child.runner.phase);
   });
   const finish = phase => {
     if (running.get(profile.id) !== child) return;
     running.delete(profile.id);
     child.runner.phase = phase;
+    child.runner.stopFailed = false;
     child.report(phase);
   };
   child.once('error', e => {
@@ -1630,17 +1679,11 @@ const server = http.createServer(async (req, res) => {
       const results = await Promise.all(ids.map(async pid => ({ id: pid, ...((await stop(pid)) || { stopped: true }) })));
       const unconfirmed = results.filter(r => !r.stopped);
       const activeBatchesCount = Array.isArray(autoSchedule.batches) ? autoSchedule.batches.filter(b => b && b.enabled).length : 0;
-      const pendingProfilesCount = countPendingAcrossProfiles();
+      const ledSum = summarizeLedgerStatusAcrossProfiles();
       return send(res, unconfirmed.length ? 409 : 200, {
-        ok: unconfirmed.length === 0,
-        total: ids.length,
-        stoppedCount: results.length - unconfirmed.length,
-        failedCount: unconfirmed.length,
-        activeBatchesCount,
-        mainScheduleEnabled: Boolean(autoSchedule && autoSchedule.enabled),
-        pendingProfilesCount,
-        results,
-        ...(unconfirmed.length ? { error: '部分账号停止未确认，请重试。' } : {})
+        ok: unconfirmed.length === 0, total: ids.length, stoppedCount: results.length - unconfirmed.length,
+        failedCount: unconfirmed.length, activeBatchesCount, mainScheduleEnabled: Boolean(autoSchedule && autoSchedule.enabled),
+        ...ledSum, results, ...(unconfirmed.length ? { error: '部分账号停止未确认，请重试。' } : {})
       });
     }
     if (req.method === 'GET' && url.pathname === '/api/safety') {
@@ -1657,8 +1700,15 @@ const server = http.createServer(async (req, res) => {
       if (safetyState.protection && (!opts.detectedAt || opts.detectedAt !== safetyState.protection.detectedAt)) {
         return send(res, 409, { error: '保护异常状态已变化或缺少校验戳，请刷新后再核实。' });
       }
+      const diskProt = loadProtectionStrict(protectionFile);
+      if (diskProt.status === 'io_error') {
+        return send(res, 500, { error: '保护状态文件仍不可读（' + (diskProt.issue && diskProt.issue.message || 'IO_ERROR') + '），已拒绝覆盖原件。' });
+      }
+      for (const item of diskProt.items) {
+        if (item && item.id && !holds.has(item.id)) holds.set(item.id, item);
+      }
       let backupPath = '';
-      if (safetyState.protection && fs.existsSync(protectionFile)) {
+      if (safetyState.protection || diskProt.status !== 'missing') {
         backupPath = backupCorruptedFile(protectionFile);
       }
       writeJson(protectionFile, [...holds.values()]);
@@ -1674,10 +1724,12 @@ const server = http.createServer(async (req, res) => {
       if (opts.confirmedManualReview !== true) {
         return send(res, 400, { error: '请先确认已人工核对定时计划与学校时间。' });
       }
-      let backupPath = '';
-      if (safetyState.schedule && fs.existsSync(SCHEDULE_FILE)) {
-        backupPath = backupCorruptedFile(SCHEDULE_FILE);
+      if (running.size || scheduled.size) return send(res, 409, { error: '仍有运行或排队中的任务，请先全部停止后再重置定时文件。' });
+      if (opts.detectedAt && safetyState.schedule && safetyState.schedule.detectedAt && opts.detectedAt !== safetyState.schedule.detectedAt) {
+        return send(res, 409, { error: '定时异常状态已变化，请刷新后再核实。' });
       }
+      let backupPath = '';
+      if (safetyState.schedule) backupPath = backupCorruptedFile(SCHEDULE_FILE);
       autoSchedule = normalizeAutoSchedule({ enabled: false, status: 'disabled', batches: [] });
       writeJson(SCHEDULE_FILE, autoSchedule);
       safetyState.schedule = null;
@@ -1954,13 +2006,23 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'POST' && url.pathname === '/api/batch/stop') {
       const opts = await body(req);
       const ids = [...new Set(Array.isArray(opts.profileIds) ? opts.profileIds.map(String).filter(Boolean) : [])];
+      const allProfs = listProfiles();
       const results = await Promise.all(ids.map(async pid => {
         const sr = await stop(pid);
         await closeInspection(pid, { markRouteStopped: true });
-        return { id: pid, ...(sr || { stopped: true }) };
+        const flags = inspectStopLedgerFlags(allProfs.find(p => p.id === pid));
+        return { id: pid, ...(sr || { stopped: true }), ...flags };
       }));
       const unconfirmed = results.filter(r => !r.stopped);
-      return send(res, unconfirmed.length ? 409 : 200, { ok: unconfirmed.length === 0, results, ...(unconfirmed.length ? { error: '部分账号停止未确认，请重试。' } : {}) });
+      const batchSummary = {
+        pendingProfilesCount: results.filter(r => r.hasPending).length,
+        corruptedProfilesCount: results.filter(r => r.ledgerCorrupted).length,
+        unreadableProfilesCount: results.filter(r => r.ledgerUnreadable).length,
+        unattributedProfilesCount: results.filter(r => r.hasUnattributedPending || r.hasOtherPending).length,
+        mainScheduleEnabled: Boolean(autoSchedule && autoSchedule.enabled),
+        activeBatchesCount: Array.isArray(autoSchedule.batches) ? autoSchedule.batches.filter(b => b && b.enabled).length : 0
+      };
+      return send(res, unconfirmed.length ? 409 : 200, { ok: unconfirmed.length === 0, ...batchSummary, results, ...(unconfirmed.length ? { error: '部分账号停止未确认，请重试。' } : {}) });
     }
     if (req.method === 'POST' && url.pathname === '/api/batch/precheck') {
       if (batchPrecheckRunning) return send(res, 409, { error: '批量预检正在进行中，请稍候再试。' });
@@ -2070,16 +2132,20 @@ const server = http.createServer(async (req, res) => {
           for (const fn of ['config.json', 'config.json.bak']) {
             const fp = path.join(d, fn);
             try {
-              if (!fs.existsSync(fp)) continue;
-              const raw = JSON.parse(fs.readFileSync(fp, 'utf8'));
+              const rawText = fs.readFileSync(fp, 'utf8');
+              const raw = JSON.parse(rawText);
               if (raw && raw.notify && raw.notify.webhook) {
-                raw.notify.webhook = '';
-                raw.notify.webhookEnabled = false;
-                writeJson(fp, raw);
-                if (fs.existsSync(fp + '.bak')) { try { fs.unlinkSync(fp + '.bak'); } catch {} }
+                if (fn === 'config.json.bak') {
+                  try { fs.unlinkSync(fp); } catch { cleanupWarnings.push((p.name || p.id) + '/' + fn); }
+                } else {
+                  raw.notify.webhook = '';
+                  raw.notify.webhookEnabled = false;
+                  writeJson(fp, raw);
+                  try { fs.unlinkSync(fp + '.bak'); } catch (ue) { if (!ue || ue.code !== 'ENOENT') cleanupWarnings.push((p.name || p.id) + '/config.json.bak'); }
+                }
               }
-            } catch {
-              cleanupWarnings.push((p.name || p.id) + '/' + fn);
+            } catch (fe) {
+              if (!fe || fe.code !== 'ENOENT') cleanupWarnings.push((p.name || p.id) + '/' + fn);
             }
           }
         }
@@ -2102,7 +2168,6 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'POST' && url.pathname === '/api/shutdown') {
       const activeBatchesCount = Array.isArray(autoSchedule.batches) ? autoSchedule.batches.filter(b => b && b.enabled).length : 0;
       const mainScheduleEnabled = Boolean(autoSchedule && autoSchedule.enabled);
-      const pendingProfilesCount = countPendingAcrossProfiles();
       closingDashboard = true;
       let stopped = false;
       try { stopped = await stopAllLocalWork(); }
@@ -2112,8 +2177,9 @@ const server = http.createServer(async (req, res) => {
           armAutoSchedule();
         }
       }
-      if (!stopped) return send(res, 409, { error: '部分账号停止未确认，控制台保持打开，请重试。' });
-      send(res, 200, { ok: true, activeBatchesCount, mainScheduleEnabled, pendingProfilesCount });
+      const ledSum = summarizeLedgerStatusAcrossProfiles();
+      if (!stopped) return send(res, 409, { error: '部分账号停止未确认，控制台保持打开，请重试。', activeBatchesCount, mainScheduleEnabled, ...ledSum });
+      send(res, 200, { ok: true, activeBatchesCount, mainScheduleEnabled, ...ledSum });
       setTimeout(() => { releaseInstanceFiles(); server.close(() => process.exit(0)); setTimeout(() => process.exit(0), 1500); }, 200);
       return;
     }
@@ -2236,6 +2302,7 @@ const server = http.createServer(async (req, res) => {
           await closeInspection(id);
         }
         updateEditableProfile(target, updates);
+        invalidateLedgerSafetyCache(id);
         if (needsStop || probeMeta.passwordCleared) {
           try {
             fs.rmSync(path.join(runtimeDir(target), 'config.json'), { force: true });
@@ -2266,6 +2333,7 @@ const server = http.createServer(async (req, res) => {
         if (stopRes && stopRes.stopped === false) { stopFailure = stopRes; return false; }
         await closeInspection(id);
         setSelectionEntry(target, entry);
+        invalidateLedgerSafetyCache(id);
         try {
           fs.rmSync(path.join(runtimeDir(target), 'config.json'), { force: true });
           fs.rmSync(path.join(runtimeDir(target), 'config.json.bak'), { force: true });
@@ -2331,25 +2399,31 @@ const server = http.createServer(async (req, res) => {
     }
     if (req.method === 'GET' && parts.length === 4 && parts[3] === 'ledger') {
       const lf = path.join(runtimeDir(profile), ledgerLib.DEFAULT_LEDGER_FILE);
-      const l = ledgerLib.createLedger({ fs, filePath: lf });
       const lFilter = ledgerFilterFor(profile);
-      const accHash = lFilter.accountHash;
-      const legHash = lFilter.legacyAccountHash || '';
-      const info = l.inspect(lFilter);
-      const visible = (info.records || []).filter(rec => accHash ? (!rec.accountHash || rec.accountHash === accHash || (legHash && rec.accountHash === legHash)) : !rec.accountHash);
+      const info = ledgerLib.createLedger({ fs, filePath: lf }).inspect(lFilter);
+      const visible = (info.records || []).filter(rec => ledgerLib.classifyRecordOwnership(rec, lFilter) === 'owned');
       const latestMap = ledgerLib.latestByAttempt(visible);
       const sorted = [...latestMap.values()].sort((a, b) => String(a.ts || '').localeCompare(String(b.ts || '')));
       const records = sorted.filter((rec, i) => i >= sorted.length - 100 || rec.status === 'unknown');
-      const pending = ledgerLib.buildReconciliation(visible, lFilter);
+      const fullPending = ledgerLib.buildReconciliation(info.records || [], lFilter);
+      const unattributed = (fullPending.unattributedRecords || []).map(rec => {
+        const crossSiteBlocked = ledgerLib.isUnattributedCrossSite(rec, lFilter);
+        return { ...rec, canModifyDirectly: false, canResolveUnattributed: !crossSiteBlocked, crossSiteBlocked };
+      });
+      const unattributedCrossSiteCount = unattributed.filter(r => r.crossSiteBlocked && (r.status === 'unknown' || r.status === 'prepared')).length;
+      const pending = {
+        pendingSelects: fullPending.pendingSelects,
+        pendingDrops: fullPending.pendingDrops,
+        abortedPrepared: fullPending.abortedPrepared
+      };
       return send(res, 200, {
-        records,
-        pending,
-        integrity: {
-          ok: info.ok,
-          status: info.status,
-          corruptedLines: info.corruptedLines || [],
-          error: info.error || ''
-        }
+        records, pending, unattributed, unattributedCrossSiteCount,
+        unverifiedForeignSummary: {
+          pendingCount: (fullPending.otherPending || []).length,
+          pendingSelectCount: (fullPending.otherPendingSelects || []).length,
+          pendingDropCount: (fullPending.otherPendingDrops || []).length
+        },
+        integrity: { ok: info.ok, status: info.status, corruptedLines: info.corruptedLines || [], error: info.error || '' }
       });
     }
     if (req.method === 'POST' && parts.length === 5 && parts[3] === 'ledger' && parts[4] === 'recover') {
@@ -2359,35 +2433,41 @@ const server = http.createServer(async (req, res) => {
       }
       const outcome = await withProfilesLock(async () => {
         const current = listProfiles().find(p => p.id === id);
-        if (!current || accountKey(current) !== accountKey(profile) || runtimeDir(current) !== runtimeDir(profile)) {
-          return { code: 409, error: '账号状态已变化，请刷新后重试。' };
-        }
-        if (running.has(id) || scheduled.has(id)) {
-          return { code: 409, error: '该账号正在运行或排队中，请先停止任务后再恢复台账。' };
-        }
+        if (!current || accountKey(current) !== accountKey(profile) || runtimeDir(current) !== runtimeDir(profile)) return { code: 409, error: '账号状态已变化，请刷新后重试。' };
+        if (running.has(id) || scheduled.has(id)) return { code: 409, error: '该账号正在运行或排队中，请先停止任务后再恢复台账。' };
         const lf = path.join(runtimeDir(current), ledgerLib.DEFAULT_LEDGER_FILE);
-        const l = ledgerLib.createLedger({ fs, filePath: lf });
-        const info = l.inspect();
-        if (info.status === 'io_error') {
-          return { code: 500, error: info.error || '无法读取提交台账文件，请检查磁盘权限。' };
-        }
+        const info = ledgerLib.createLedger({ fs, filePath: lf }).inspect();
+        if (info.status === 'io_error') return { code: 500, error: info.error || '无法读取提交台账文件，请检查磁盘权限。' };
         let backupPath = '';
-        if (fs.existsSync(lf)) backupPath = backupCorruptedFile(lf);
-        const cleanText = (info.records || []).map(item => JSON.stringify(item)).join('\n') + (info.records && info.records.length ? '\n' : '');
+        if (options.isolateNonOwned === true) backupPath = backupCorruptedFile(lf, 'archive');
+        else backupPath = backupCorruptedFile(lf, 'corrupt');
+        const lFilter = ledgerFilterFor(current);
+        const kept = options.isolateNonOwned === true
+          ? (info.records || []).filter(rec => ledgerLib.classifyRecordOwnership(rec, lFilter) === 'owned')
+          : (info.records || []);
+        if (info.status === 'missing' && kept.length === 0) {
+          return { code: 200, ok: true, backupPath: '', preservedRecords: 0, archivedNonOwned: 0 };
+        }
+        fs.mkdirSync(path.dirname(lf), { recursive: true });
+        const cleanText = kept.map(item => JSON.stringify(item)).join('\n') + (kept.length ? '\n' : '');
         const tmpPath = tempStatePath(lf, 'recover');
         fs.writeFileSync(tmpPath, cleanText, 'utf8');
         replaceFileSync(tmpPath, lf);
         invalidateLedgerSafetyCache(normalizeCachePath(lf));
-        return { code: 200, ok: true, backupPath, preservedRecords: (info.records || []).length };
+        return { code: 200, ok: true, backupPath, preservedRecords: kept.length, archivedNonOwned: (info.records || []).length - kept.length };
       });
       if (outcome.code !== 200) return send(res, outcome.code, { error: outcome.error });
-      return send(res, 200, { ok: true, backupPath: outcome.backupPath, preservedRecords: outcome.preservedRecords });
+      return send(res, 200, outcome);
     }
-    if (req.method === 'POST' && parts.length === 5 && parts[3] === 'ledger' && parts[4] === 'resolve') {
+    if (req.method === 'POST' && parts.length === 5 && parts[3] === 'ledger' && (parts[4] === 'resolve' || parts[4] === 'resolve-unattributed')) {
       if (running.has(id) || scheduled.has(id)) {
         return send(res, 409, { error: '该账号正在运行或排队中，请先停止任务后再进行人工复核。' });
       }
       const options = await body(req);
+      const isUnattrRoute = parts[4] === 'resolve-unattributed';
+      if (isUnattrRoute && (options.confirmedManualReview !== true || options.confirmUnattributed !== true)) {
+        return send(res, 400, { error: '请明确确认已核对无账号标识记录的学校实际结果后再结案。' });
+      }
       const updated = await withProfilesLock(async () => {
         const current = listProfiles().find(p => p.id === id);
         if (!current || accountKey(current) !== accountKey(profile) || runtimeDir(current) !== runtimeDir(profile) ||
@@ -2396,7 +2476,7 @@ const server = http.createServer(async (req, res) => {
         }
         const lf = path.join(runtimeDir(current), ledgerLib.DEFAULT_LEDGER_FILE);
         const l = ledgerLib.createLedger({ fs, filePath: lf });
-        const resolvedRec = l.resolveManually(String(options.id || ''), String(options.status || ''), String(options.note || ''), ledgerFilterFor(current));
+        const resolvedRec = l.resolveManually(String(options.id || ''), String(options.status || ''), String(options.note || ''), ledgerFilterFor(current), isUnattrRoute ? { allowUnattributed: true, confirmedManualReview: true } : undefined);
         invalidateLedgerSafetyCache(normalizeCachePath(lf));
         return resolvedRec;
       });
@@ -2475,32 +2555,17 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'POST' && parts.length === 4 && parts[3] === 'stop') {
       const stopRes = await stop(id);
       await closeInspection(id, { markRouteStopped: true });
-      const rState = runnerStates.get(id);
-      let hasPending = Boolean(rState && (Number(rState.pendingCount || 0) > 0 || rState.selection === '提交待确认'));
-      let ledgerCorrupted = false;
-      try {
-        const lf = path.join(runtimeDir(profile), ledgerLib.DEFAULT_LEDGER_FILE);
-        if (fs.existsSync(lf)) {
-          const l = ledgerLib.createLedger({ fs, filePath: lf });
-          const info = l.inspect(ledgerFilterFor(profile));
-          if (info && (info.status === 'corrupted' || info.status === 'io_error')) ledgerCorrupted = true;
-          if (!hasPending && info && info.pending && ((info.pending.pendingSelects && info.pending.pendingSelects.length) || (info.pending.pendingDrops && info.pending.pendingDrops.length))) {
-            hasPending = true;
-          }
-        }
-      } catch {
-        ledgerCorrupted = true;
-      }
+      const flags = inspectStopLedgerFlags(profile);
       if (stopRes && stopRes.stopped === false) {
-        return send(res, 409, { ok: false, stopped: false, hasPending, ledgerCorrupted, error: stopRes.error || '停止未确认，请重试。' });
+        return send(res, 409, { ok: false, stopped: false, ...flags, error: stopRes.error || '停止未确认，请重试。' });
       }
-      return send(res, 200, { ok: true, stopped: true, hasPending, ledgerCorrupted });
+      return send(res, 200, { ok: true, stopped: true, ...flags });
     }
     if (req.method === 'GET' && parts.length === 4 && parts[3] === 'logs') return send(res, 200, { logs: logs(id) });
     send(res, 404, { error: '未找到接口' });
   } catch (e) {
     const msg = e && e.message ? String(e.message) : String(e || '操作失败');
-    if ((e && e.code === 'DATA_CORRUPTED') || /profiles\.json\.bak|档案数据文件/.test(msg)) {
+    if ((e && e.code === 'DATA_CORRUPTED') || /profiles\.json\.bak|档案数据文件|无法读取档案数据/.test(msg)) {
       return send(res, 500, { error: msg, code: 'DATA_CORRUPTED' });
     }
     send(res, e && e.statusCode || 400, { error: msg });
@@ -2670,16 +2735,23 @@ function tryAcquireInstanceLock() {
     }
     // 崩溃残留或 PID 被无关进程复用：通过短生命周期原子接管锁二次复核后安全接管
     const takeoverFile = INSTANCE_LOCK_FILE + '.takeover';
+    const takeoverToken = crypto.randomBytes(8).toString('hex');
     let takeoverFd;
     const tryOpenTakeover = () => {
-      try { return fs.openSync(takeoverFile, 'wx'); } catch { return undefined; }
+      try {
+        const fd = fs.openSync(takeoverFile, 'wx');
+        try { fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, token: takeoverToken, startedAt: Date.now() }), 'utf8'); } catch {}
+        return fd;
+      } catch { return undefined; }
     };
     takeoverFd = tryOpenTakeover();
     if (takeoverFd === undefined) {
       try {
         const tst = fs.statSync(takeoverFile);
-        if ((Date.now() - tst.mtimeMs) > 5000) {
-          // 原子改名隔离陈旧接管锁，避免两个竞争者同时 unlink 新创建的接管锁。
+        let tkHolder = null;
+        try { tkHolder = JSON.parse(fs.readFileSync(takeoverFile, 'utf8')); } catch {}
+        const tkPidAlive = Boolean(tkHolder && tkHolder.pid && tkHolder.pid !== process.pid && isPidAlive(tkHolder.pid));
+        if (!tkPidAlive && (Date.now() - tst.mtimeMs) > 5000) {
           const staleTrash = takeoverFile + '.stale-' + process.pid + '-' + Date.now() + '-' + crypto.randomBytes(2).toString('hex');
           try {
             fs.renameSync(takeoverFile, staleTrash);
@@ -2696,8 +2768,11 @@ function tryAcquireInstanceLock() {
       process.exit(1);
     }
     try {
+      let lockSnapRaw = null;
+      let lockSnapStat = null;
+      try { lockSnapStat = fs.statSync(INSTANCE_LOCK_FILE); lockSnapRaw = fs.readFileSync(INSTANCE_LOCK_FILE, 'utf8'); } catch {}
       let curLock = null;
-      try { curLock = JSON.parse(fs.readFileSync(INSTANCE_LOCK_FILE, 'utf8')); } catch {}
+      try { if (lockSnapRaw) curLock = JSON.parse(lockSnapRaw); } catch {}
       let curInst = null;
       try { curInst = JSON.parse(fs.readFileSync(INSTANCE_FILE, 'utf8')); } catch {}
       let aliveMsg = null;
@@ -2719,6 +2794,21 @@ function tryAcquireInstanceLock() {
         showLauncherErrorBox(aliveMsg);
         process.exit(1);
       }
+      let canUnlink = false;
+      if (lockSnapRaw !== null && lockSnapStat) {
+        try {
+          const st2 = fs.statSync(INSTANCE_LOCK_FILE);
+          const raw2 = fs.readFileSync(INSTANCE_LOCK_FILE, 'utf8');
+          canUnlink = (st2.ino === lockSnapStat.ino && st2.mtimeMs === lockSnapStat.mtimeMs && raw2 === lockSnapRaw);
+        } catch (e2) { canUnlink = Boolean(e2 && e2.code === 'ENOENT'); }
+      } else {
+        try { fs.statSync(INSTANCE_LOCK_FILE); canUnlink = false; }
+        catch (e2) { canUnlink = Boolean(e2 && e2.code === 'ENOENT'); }
+      }
+      if (!canUnlink) {
+        const msg = '当前数据目录正在由另一实例启动中，已拒绝重复启动以防争用数据。';
+        console.error(msg); showLauncherErrorBox(msg); process.exit(1);
+      }
       try { fs.unlinkSync(INSTANCE_LOCK_FILE); } catch {}
       if (!tryAcquireInstanceLock()) {
         const msg = '当前数据目录正在由另一实例启动中，已拒绝重复启动以防争用数据。';
@@ -2728,7 +2818,10 @@ function tryAcquireInstanceLock() {
       }
     } finally {
       try { fs.closeSync(takeoverFd); } catch {}
-      try { fs.unlinkSync(takeoverFile); } catch {}
+      try {
+        const curTk = JSON.parse(fs.readFileSync(takeoverFile, 'utf8'));
+        if (curTk && curTk.token === takeoverToken) fs.unlinkSync(takeoverFile);
+      } catch {}
     }
   }
   server.listen(PORT, '127.0.0.1', () => {

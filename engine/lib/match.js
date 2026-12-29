@@ -23,11 +23,21 @@ function normalize(value) {
 }
 
 function termPrefixEnd(value) {
+  // 仅剥离标准正方学年学期前缀 (YYYY-YYYY-N)- 或 (YYYY-YYYY-NN)-，避免 (实验)-/(理论)- 误碰撞
   if (!value || value.charCodeAt(0) !== 40) return 0;
-  var close = value.indexOf(')', 1);
-  if (close === -1) return 0;
+  var len = value.length;
+  if (len < 13) return 0;
+  for (var i = 1; i <= 4; i++) { var c = value.charCodeAt(i); if (c < 48 || c > 57) return 0; }
+  if (value.charCodeAt(5) !== 45) return 0;
+  for (var j = 6; j <= 9; j++) { var d = value.charCodeAt(j); if (d < 48 || d > 57) return 0; }
+  if (value.charCodeAt(10) !== 45) return 0;
+  var c11 = value.charCodeAt(11);
+  if (c11 < 48 || c11 > 57) return 0;
+  var close = 12;
+  if (close < len && value.charCodeAt(close) >= 48 && value.charCodeAt(close) <= 57) close++;
+  if (close >= len || value.charCodeAt(close) !== 41) return 0;
   var next = close + 1;
-  return next < value.length && value.charCodeAt(next) === 45 ? next + 1 : next;
+  return next < len && value.charCodeAt(next) === 45 ? next + 1 : next;
 }
 
 function stripTermPrefix(value) {
@@ -134,7 +144,8 @@ function matchesAny(targets, id, number, name, code) {
     // 完整教学班 ID / 明确班号 / 完整班名精确匹配
     if (id && id === t.expected) return true;
     if (number && number === t.expected) return true;
-    if (t.code && t.number && number && number !== t.number && number !== t.compact && number !== t.expected) continue;
+    // 显式课程代码或班号与 "课程号-班号" 目标矛盾时，禁止回退匹配 jxbmc。
+    if (t.code && t.number && ((code && code !== t.code) || (number && number !== t.number && number !== t.compact && number !== t.expected))) continue;
     if (name && (name === t.expected || (t.compact && nameCompact === t.compact))) return true;
     // 仅在目标形如 "课程号-班号" 时，按课程号 + 明确班号/班名精确匹配；禁止用内部 jxb_id 后缀猜测。
     if (!t.code || !t.number || code !== t.code) continue;
@@ -162,7 +173,8 @@ function explainTeachingClassMatch(course, target) {
   var code = normalize(course && (course.kch || course.kch_id));
   if (id && id === t.expected) return '返回字段 jxb_id 与目标教学班 ID 完全一致（值：' + String(course.jxb_id) + '）';
   if (number && number === t.expected) return '返回字段 jxb 与目标教学班完全一致（值：' + String(course.jxb) + '）';
-  if (name && (name === t.expected || (t.compact && nameCompact === t.compact))) return '返回字段 jxbmc 与目标教学班完全一致（值：' + String(course.jxbmc) + '）';
+  var conflict = Boolean(t.code && t.number && ((code && code !== t.code) || (number && number !== t.number && number !== t.compact && number !== t.expected)));
+  if (!conflict && name && (name === t.expected || (t.compact && nameCompact === t.compact))) return '返回字段 jxbmc 与目标教学班完全一致（值：' + String(course.jxbmc) + '）';
   if (t.code && t.number && code === t.code) {
     if (number && number === t.number) return '课程代码=' + t.code + ' + 明确班号 jxb=' + String(course.jxb);
     var nameNumber = extractExplicitClassNumber(name, t.code);
@@ -245,7 +257,7 @@ function compileRoleMatcher(groups, njdm) {
   function addNameTarget(map, key, t, bit) {
     var arr = map.get(key);
     if (!arr) { arr = []; map.set(key, arr); }
-    arr.push({ bit: bit, number: t.number, compact: t.compact, expected: t.expected });
+    arr.push({ bit: bit, code: t.code, number: t.number, compact: t.compact, expected: t.expected });
   }
   function addGroup(items, bit) {
     for (var i = 0; i < items.length; i++) {
@@ -268,15 +280,17 @@ function compileRoleMatcher(groups, njdm) {
       }
     }
   }
-  function allowedMaskForName(rawMaskMap, plainMaskMap, targetsMap, key, number) {
+  function allowedMaskForName(rawMaskMap, plainMaskMap, targetsMap, key, number, code) {
     var raw = rawMaskMap.get(key) || 0;
-    if (!raw || !number) return raw;
+    if (!raw || (!number && !code)) return raw;
     var arr = targetsMap.get(key);
     if (!arr) return raw;
     var out = plainMaskMap.get(key) || 0;
     for (var ti = 0; ti < arr.length; ti++) {
       var t = arr[ti];
-      if (number === t.number || number === t.compact || number === t.expected) out |= t.bit;
+      if (code && t.code && code !== t.code) continue;
+      if (number && number !== t.number && number !== t.compact && number !== t.expected) continue;
+      out |= t.bit;
     }
     return out;
   }
@@ -312,7 +326,7 @@ function compileRoleMatcher(groups, njdm) {
       codeForCheck = normalize(course.kch || course.kch_id);
       name = normalize(course.jxbmc);
       if (name) {
-        mask |= allowedMaskForName(expectedMask, plainExpectedMask, expectedTargets, name, number);
+        mask |= allowedMaskForName(expectedMask, plainExpectedMask, expectedTargets, name, number, codeForCheck);
         if (mask !== fullMask) {
           nameStart = termPrefixEnd(name);
           if (compactList) {
@@ -320,14 +334,14 @@ function compileRoleMatcher(groups, njdm) {
             for (var ci = 0; ci < compactList.length; ci++) {
               var c = compactList[ci];
               if (compactLen === c.length && (!nameStart ? name === c : (name.charCodeAt(nameStart) === c.charCodeAt(0) && name.endsWith(c)))) {
-                mask |= number
-                  ? allowedMaskForName(compactMap, plainCompactMask, compactTargets, c, number)
+                mask |= (number || codeForCheck)
+                  ? allowedMaskForName(compactMap, plainCompactMask, compactTargets, c, number, codeForCheck)
                   : compactMasks[ci];
               }
             }
           } else {
             var compactKey = nameStart ? name.slice(nameStart) : name;
-            mask |= allowedMaskForName(compactMap, plainCompactMask, compactTargets, compactKey, number);
+            mask |= allowedMaskForName(compactMap, plainCompactMask, compactTargets, compactKey, number, codeForCheck);
           }
         }
       }

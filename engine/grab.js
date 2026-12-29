@@ -41,7 +41,7 @@ function sleep(ms) {
 var cfg = loadConfig();
 var statePath = path.resolve(dir, cfg.stateFile || 'state.json');
 var notifyMod = require('./lib/notify');
-var logger = notifyMod.makeLogger(cfg, host.write);
+var logger = notifyMod.makeLogger(Object.assign({}, cfg, host.dir && !cfg.logDir ? { logDir: dir } : {}), host.write);
 var log = logger.log;
 var notify = logger.notify;
 var beep = notifyMod.beep;
@@ -114,16 +114,29 @@ var accountHash = hasExplicitHash
   ? String(cfg.accountIdentity.usernameHash || '').trim()
   : (cfg.login && cfg.login.username ? ledgerLib.shortHash(expectedOrigin() + '|' + String(cfg.login.username).trim().toLowerCase()) : '');
 // 旧独立配置曾直接使用含路径的 base 记账。别名只参与同一具名账号的台账核对，不授权 Cookie。
-var rawExplicitLegacy = hasExplicitHash && cfg.accountIdentity && typeof cfg.accountIdentity.legacyAccountHash === 'string'
-  ? cfg.accountIdentity.legacyAccountHash.trim()
-  : '';
-var computedLegacy = !hasExplicitHash && accountHash
-  ? ledgerLib.computeLegacyAccountHash(cfg.base, cfg.login && cfg.login.username, expectedOrigin())
-  : '';
-var legacyCandidate = hasExplicitHash ? rawExplicitLegacy : computedLegacy;
-var legacyAccountHash = accountHash && legacyCandidate && legacyCandidate !== accountHash
-  ? legacyCandidate
-  : undefined;
+var rawExplicitLegacyList = hasExplicitHash && cfg.accountIdentity && Array.isArray(cfg.accountIdentity.legacyAccountHashes)
+  ? cfg.accountIdentity.legacyAccountHashes
+  : [];
+var legacyAccountHashes = [];
+if (accountHash) {
+  var _legSeen = new Set([accountHash]);
+  var _addLegHash = function (v) {
+    if (typeof v !== 'string') return;
+    var h = v.trim();
+    if (!h || _legSeen.has(h) || legacyAccountHashes.length >= 16) return;
+    _legSeen.add(h);
+    legacyAccountHashes.push(h);
+  };
+  if (hasExplicitHash) {
+    _addLegHash(cfg.accountIdentity && cfg.accountIdentity.legacyAccountHash);
+    for (var _li = 0; _li < rawExplicitLegacyList.length; _li++) _addLegHash(rawExplicitLegacyList[_li]);
+  } else {
+    _addLegHash(ledgerLib.computeLegacyAccountHash(cfg.base, cfg.login && cfg.login.username, expectedOrigin()));
+  }
+}
+var legacyAccountHash = legacyAccountHashes.length ? legacyAccountHashes[0] : undefined;
+var ledgerOriginChanged = Boolean(cfg.accountIdentity && cfg.accountIdentity.originChanged);
+var ledgerAccountSwitched = Boolean(cfg.accountIdentity && cfg.accountIdentity.accountSwitched);
 var ledger = ledgerLib.createLedger({
   fs: fs,
   filePath: path.resolve(dir, cfg.ledgerFile || ledgerLib.DEFAULT_LEDGER_FILE),
@@ -149,11 +162,16 @@ function currentTermKey() {
 }
 
 function ledgerFilter() {
-  return {
+  var filter = {
     accountHash: accountHash,
-    legacyAccountHash: legacyAccountHash,
+    origin: expectedOrigin(),
+    originChanged: ledgerOriginChanged,
+    accountSwitched: ledgerAccountSwitched,
     termKey: currentTermKey() !== '--' ? currentTermKey() : undefined
   };
+  if (legacyAccountHash) filter.legacyAccountHash = legacyAccountHash;
+  if (legacyAccountHashes.length) filter.legacyAccountHashes = legacyAccountHashes;
+  return filter;
 }
 
 function identityMatchesSaved(meta) {
@@ -241,6 +259,18 @@ function reconcileLedgerState() {
   if (rec.pendingDrops && rec.pendingDrops.length) {
     log('[对账] 发现 ' + rec.pendingDrops.length + ' 条结果未知的退选记录，已进入保护暂停，禁止自动重放。', 'warn');
     review = { op: 'drop', record: rec.pendingDrops[0] };
+    pauseForRestriction('review');
+    return;
+  }
+  if (rec.unattributedPending && rec.unattributedPending.length) {
+    log('[对账] 发现 ' + rec.unattributedPending.length + ' 条无账号标识的待核实提交记录，已保守进入保护暂停（未认领、未修改原记录）。', 'warn');
+    review = { op: 'ledger_unattributed', count: rec.unattributedPending.length };
+    pauseForRestriction('review');
+    return;
+  }
+  if (rec.otherPending && rec.otherPending.length) {
+    log('[对账] 当前目录存在 ' + rec.otherPending.length + ' 条其他或未验证归属身份的待核实记录，已保守进入保护暂停（未认领、未修改）。', 'warn');
+    review = { op: 'ledger_unverified', count: rec.otherPending.length };
     pauseForRestriction('review');
     return;
   }
@@ -1475,6 +1505,7 @@ async function executeSubmitWithLedger(rc, course, detail, timing, handleOptions
     try {
       ledgerEntry = ledger.append({
         profileId: cfg.profileId || '',
+        origin: expectedOrigin(),
         accountHash: accountHash,
         termKey: currentTermKey(),
         batchKey: cfg.batchKey || '',
@@ -1693,6 +1724,7 @@ function deps(rc) {
           try {
             dropRec = ledger.append({
               profileId: cfg.profileId || '',
+              origin: expectedOrigin(),
               accountHash: accountHash,
               termKey: currentTermKey(),
               batchKey: cfg.batchKey || '',

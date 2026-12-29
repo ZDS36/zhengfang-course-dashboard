@@ -58,15 +58,50 @@ function maskWebhookUrl(rawUrl) {
 
 function redactSensitive(text) {
   if (!text) return '';
-  return String(text)
-    .replace(/("(?:Authorization)"\s*:\s*"(?:Bearer|Basic|Token)\s+)[^"]+/gi, '$1[已脱敏]')
-    .replace(/(Authorization\s*:\s*(?:Bearer|Basic|Token)\s+)"?[^\s;,"']+"?/gi, '$1[已脱敏]')
-    .replace(/(\bCookie\s*:\s*)[^\r\n]+/gi, '$1[已脱敏]')
-    .replace(/("[a-z0-9_-]*(?:password|passwd|pwd|pass|secret|token|key|webhook)"\s*:\s*")[^"]*/gi, '$1[已脱敏]')
-    .replace(/(\b[a-z0-9_-]*(?:password|passwd|pwd|pass|secret|token|key|webhook)\s*[:=]\s*)[^\s&;,"']+/gi, '$1[已脱敏]')
-    .replace(/(JSESSIONID|cookie)\s*[:=]\s*[^\s;,"']+/gi, '$1=[已脱敏]')
+  var s = String(text);
+  var REDACTED = '[已脱敏]';
+  // 全部使用线性时间正则（否定字符类，无嵌套量词回溯、无 4096 截断上限）；
+  // 所有 (?!\s*\[已脱敏\]) 均锚定在 : 或 = 后，杜绝 \s* 回溯吞并后续字段，并保证严格幂等。
+  return s
+    // 1) JSON / 头 Authorization / Proxy-Authorization（支持 Digest、转义/单/双引号包裹含空格、未闭合尾部、超长值）
+    .replace(/((?:\\?["'])?(?:proxy-)?authorization(?:\\?["'])?\s*[:=])(?!\s*\[已脱敏\])([ \t]*digest\s+)(?!\s*\[已脱敏\])[^\r\n]+/gi, '$1$2[已脱敏]')
+    .replace(/((?:\\?["'])?(?:proxy-)?authorization(?:\\?["'])?\s*[:=])([ \t]*)(?:(?:\\?")(?:\\\\|\\"|[^"\\\r\n])*\\?"|(?:\\?')(?:\\\\|\\'|[^'\\\r\n])*\\?')/gi, '$1$2[已脱敏]')
+    .replace(/((?:\\?["'])?(?:proxy-)?authorization(?:\\?["'])?\s*[:=][ \t]*(?:bearer|basic|token|digest|apikey|oauth))([ \t]+)(?!\[已脱敏\])(?:\\?"(?:\\\\|\\"|[^"\\\r\n])*(?:\\?")?|\\?'(?:\\\\|\\'|[^'\\\r\n])*(?:\\?')?|[^\r\n"',}&\]\[]+)/gi, function (full, pfx, sp) {
+      var val = full.slice(pfx.length + sp.length);
+      if (val.charAt(0) === '"' || val.charAt(0) === "'" || val.startsWith('\\"') || val.startsWith("\\'")) return pfx + sp + REDACTED;
+      return pfx + sp + val.replace(/^[^\s;]+/, REDACTED);
+    })
+    .replace(/((?:\\?["'])?(?:proxy-)?authorization(?:\\?["'])?\s*[:=])(?!\s*(?:(?:bearer|basic|token|digest|apikey|oauth)\s+)?\[已脱敏\])([ \t]*)(?:[^\s;"',}&\]\r\n]+)(?:[ \t]+(?!\[已脱敏\])[^\r\n"',}&\]\[]+)?/gi, '$1$2[已脱敏]')
+    // 2) 独立 Bearer / Basic 凭证（支持含空格引号/转义引号包裹、超长值，严格幂等）
+    .replace(/\b((?:Bearer|Basic))([ \t]+)(?!\[已脱敏\])(?:\\?"(?:\\\\|\\"|[^"\\\r\n])*(?:\\?")?|\\?'(?:\\\\|\\'|[^'\\\r\n])*(?:\\?')?|(?:\\\\|\\["']|[^\s;"',}&\]\r\n])+)/gi, '$1$2[已脱敏]')
+    // 3) JSON 内嵌的 "Cookie: ..." / 'Set-Cookie: ...'（严格停在闭合引号，不吞后续业务字段）
+    .replace(/((?:\\?")(?:set-)?cookie\s*:)(?!\s*\[已脱敏\])([ \t]*)(?:\\\\|\\"|[^"\\\r\n])*/gi, '$1$2[已脱敏]')
+    .replace(/((?:\\?')(?:set-)?cookie\s*:)(?!\s*\[已脱敏\])([ \t]*)(?:\\\\|\\'|[^'\\\r\n])*/gi, '$1$2[已脱敏]')
+    // 4) 普通 / RFC 7230 折叠多行 Cookie / Set-Cookie 头（负前瞻锚定在 : 后，防回溯吞引号）
+    .replace(/(\b(?:set-)?cookie\s*:)(?!\s*\[已脱敏\])([ \t]*)[^\r\n]*(?:\r?\n[ \t]+[^\r\n]*)*/gi, '$1$2[已脱敏]')
+    .replace(/((?:\\?")(?:set-)?cookie(?:\\?")\s*[:=][ \t]*\\?")(?!\[已脱敏\])(?:\\\\|\\"|[^"\\\r\n])*/gi, '$1[已脱敏]')
+    .replace(/((?:\\?')(?:set-)?cookie(?:\\?')\s*[:=][ \t]*\\?')(?!\[已脱敏\])(?:\\\\|\\'|[^'\\\r\n])*/gi, '$1[已脱敏]')
+    // 5) JSESSIONID / SESSIONID / SF_cookie_N / CSRF / Auth / API-Key / cookie 内 route
+    .replace(/(\b(?:JSESSIONID|SESSIONID|PHPSESSID|ASP\.NET_SessionId|SF_cookie_\d+|x-csrf-token|x-xsrf-token|x-auth-token|x-api-key)\s*[:=])(?!\s*(?:\\?["'])?\[已脱敏\])([ \t]*(?:\\?["'])?)(?:\\\\|\\["']|[^\s;"',}&\]\r\n])+/gi, '$1$2[已脱敏]')
+    .replace(/(;\s*route\s*=)(?!\s*(?:\\?["'])?\[已脱敏\])([ \t]*(?:\\?["'])?)(?:\\\\|\\["']|[^\s;"',}&\]\r\n])+/gi, '$1$2[已脱敏]')
+    // 6) URL 编码凭据（%3D / %3A）
+    .replace(/((?:proxy-)?authorization|set-cookie|cookie|username|loginusername|password|passwd|pwd|pw|token|secret|jsessionid|sessionid|sid)(%3[ad])(?:%20)?(?!\[已脱敏\])(?:(?!%26|%0[ad]|[\s&;"',}\]]).)+/gi, '$1$2[已脱敏]')
+    // 7) 常见敏感字段：带配对双/单/转义引号键值对（支持混用引号、无 4096 上限、避免误伤 bypass/compass）
+    .replace(/((?:\\?["'])(?:[a-z0-9_.-]*[_.-])?(?:password|passwd|pwd|pw|passphrase|pass|secret|token|webhook|credential|api[_-]?key|access[_-]?key|private[_-]?key|loginusername|username|sid)(?:\\?["'])\s*[:=][ \t]*\\?")(?!\[已脱敏\])(?:\\\\|\\"|[^"\\\r\n])*/gi, '$1[已脱敏]')
+    .replace(/((?:\\?["'])(?:[a-z0-9_.-]*[_.-])?(?:password|passwd|pwd|pw|passphrase|pass|secret|token|webhook|credential|api[_-]?key|access[_-]?key|private[_-]?key|loginusername|username|sid)(?:\\?["'])\s*[:=][ \t]*\\?')(?!\[已脱敏\])(?:\\\\|\\'|[^'\\\r\n])*/gi, '$1[已脱敏]')
+    // 8) 无引号字段名 + 引号值（支持混用引号，如 password="ab'cd" 或 password='ab"cd'）
+    .replace(/(\b(?:[a-z0-9_.-]*[_.-])?(?:password|passwd|pwd|pw|passphrase|pass|secret|token|webhook|credential|api[_-]?key|access[_-]?key|private[_-]?key|loginusername|username|sid)\s*[:=][ \t]*\\?")(?!\[已脱敏\])(?:\\\\|\\"|[^"\\\r\n])*/gi, '$1[已脱敏]')
+    .replace(/(\b(?:[a-z0-9_.-]*[_.-])?(?:password|passwd|pwd|pw|passphrase|pass|secret|token|webhook|credential|api[_-]?key|access[_-]?key|private[_-]?key|loginusername|username|sid)\s*[:=][ \t]*\\?')(?!\[已脱敏\])(?:\\\\|\\'|[^'\\\r\n])*/gi, '$1[已脱敏]')
+    // 9) 无引号字段名 + 无引号值（保留 jxbKey / termKey / batchKey 等业务键；避免误伤 bypass / compass）
+    .replace(/(\b(?!jxbkey\b|termkey\b|batchkey\b|accountkey\b|entrykey\b|inputkey\b|configkey\b|statkey\b|cachekey\b|bucketkey\b)(?:[a-z0-9_.-]*[_.-])?(?:password|passwd|pwd|pw|passphrase|pass|secret|token|webhook|credential|api[_-]?key|access[_-]?key|private[_-]?key|loginusername|username|sid)\s*[:=])(?!\s*\[已脱敏\])([ \t]*)([^\s&;,"'}\]\r\n]+)/gi, '$1$2[已脱敏]')
+    // 10) 兜底 cookie=/cookie: 键值形态
+    .replace(/(\bcookie\s*[:=])(?!\s*(?:\\?["'])?\[已脱敏\])([ \t]*(?:\\?["'])?)[^\s;"',}&\]\r\n]+/gi, '$1$2[已脱敏]')
+    // 11) 常见邮箱地址脱敏
+    .replace(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, '[邮箱已脱敏]')
+    // 12) 长数字账号/学号脱敏
     .replace(/\b(\d{4})\d{4,}(\d{2,3})\b/g, '$1****$2')
-    .replace(/https?:\/\/[^\s"'<>]+/gi, function (m) {
+    // 13) 完整 URL 与协议相对 //host.tld/... 路径/参数/哈希/用户信息脱敏
+    .replace(/https?:\/\/[^\s"'<>\\]+/gi, function (m) {
       try {
         var u = new URL(m);
         if ((u.pathname && u.pathname !== '/') || u.search || u.hash || u.username || u.password) {
@@ -76,7 +111,81 @@ function redactSensitive(text) {
       } catch (e) {
         return '[链接已脱敏]';
       }
+    })
+    .replace(/(^|[\s"'(\[])(\/\/[a-z0-9.-]+\.[a-z]{2,}[^\s"'<>\\)]*)/gi, function (_, pfx, rel) {
+      try {
+        var u = new URL('https:' + rel);
+        if ((u.pathname && u.pathname !== '/') || u.search || u.hash || u.username || u.password) {
+          return pfx + '//' + u.host + ((u.pathname && u.pathname !== '/') ? '/***' : '') + (u.search ? '?***' : '') + (u.hash ? '#***' : '');
+        }
+        return pfx + rel;
+      } catch (e) {
+        return pfx + '[链接已脱敏]';
+      }
     });
+}
+
+function redactStructured(value, depth, state) {
+  var st = state || { stack: new Set(), nodes: 0, maxNodes: 500 };
+  if (st.nodes >= st.maxNodes) return '[已截断]';
+  st.nodes++;
+  var d = depth || 0;
+  if (d > 6) return '[已截断]';
+  if (value === null || value === undefined) return value;
+  if (typeof value === 'string') return redactSensitive(value);
+  if (typeof value === 'number' || typeof value === 'boolean') return value;
+  if (value instanceof Date) return isNaN(value.getTime()) ? '[无效日期]' : value.toISOString();
+  if (typeof URL === 'function' && value instanceof URL) return redactSensitive(value.href);
+  var isErr = value instanceof Error || (typeof value === 'object' && Object.prototype.toString.call(value) === '[object Error]');
+  if (isErr) {
+    var msg = redactSensitive(value.message || String(value));
+    if (value.cause !== undefined && !st.stack.has(value)) {
+      st.stack.add(value);
+      var causeOut = redactStructured(value.cause, d + 1, st);
+      st.stack.delete(value);
+      return { message: msg, cause: causeOut };
+    }
+    return msg;
+  }
+  if (typeof value === 'object') {
+    if (st.stack.has(value)) return '[循环引用]';
+    st.stack.add(value);
+    try {
+      if (Array.isArray(value)) {
+        var sliced = value.slice(0, 100).map(function (item) { return redactStructured(item, d + 1, st); });
+        if (value.length > 100) sliced.push('[已截断]');
+        return sliced;
+      }
+      if (value instanceof Set) {
+        var sArr = [];
+        var si = 0;
+        value.forEach(function (v) { if (si++ < 100) sArr.push(redactStructured(v, d + 1, st)); });
+        if (value.size > 100) sArr.push('[已截断]');
+        return sArr;
+      }
+      if (value instanceof Map) {
+        var mObj = {};
+        var sensitiveMapRe = /^(?:proxy-)?authorization$|^(?:set-)?cookie$|(?:password|passwd|pwd|pw|passphrase|pass|secret|token|webhook|credential|api[_-]?key|access[_-]?key|private[_-]?key|loginusername|username|jsessionid|sessionid|sid)/i;
+        value.forEach(function (v, k) {
+          var ks = String(k);
+          mObj[ks] = sensitiveMapRe.test(ks) ? '[已脱敏]' : redactStructured(v, d + 1, st);
+        });
+        return mObj;
+      }
+      var out = {};
+      var sensitiveKeyRe = /^(?:proxy-)?authorization$|^(?:set-)?cookie$|(?:password|passwd|pwd|pw|passphrase|pass|secret|token|webhook|credential|api[_-]?key|access[_-]?key|private[_-]?key|loginusername|username|jsessionid|sessionid|sid)/i;
+      var keys = Object.keys(value);
+      for (var i = 0; i < keys.length; i++) {
+        var k = keys[i];
+        if (sensitiveKeyRe.test(k)) out[k] = '[已脱敏]';
+        else out[k] = redactStructured(value[k], d + 1, st);
+      }
+      return out;
+    } finally {
+      st.stack.delete(value);
+    }
+  }
+  return redactSensitive(String(value));
 }
 
 function isInQuietHours(quietHours, nowDate) {
@@ -257,23 +366,30 @@ function createNotifier(rawCfg, options) {
 }
 
 function makeLogger(cfg, write) {
-  var logFile = path.resolve(__dirname, '..', cfg.logFile || 'grab.log');
+  var logFile = path.resolve(cfg.logDir || path.resolve(__dirname, '..'), cfg.logFile || 'grab.log');
   var stream = null;
-  if (!cfg.managedLog) {
-    try { stream = fs.createWriteStream(logFile, { flags: 'a', encoding: 'utf8' }); } catch (e) { stream = null; }
-  }
+  var streamInit = false;
   var lines = [];
+
+  function ensureStream() {
+    if (cfg.managedLog || streamInit) return stream;
+    streamInit = true;
+    try { stream = fs.createWriteStream(logFile, { flags: 'a', encoding: 'utf8' }); } catch (e) { stream = null; }
+    return stream;
+  }
 
   function log(msg, level) {
     level = level || 'info';
     var time = ts();
-    var line = '[' + time + '] ' + msg;
+    var safeMsg = (cfg.notify && cfg.notify.redact === false) ? String(msg || '') : redactSensitive(msg);
+    var line = '[' + time + '] ' + safeMsg;
     var color = LEVEL_COLOR[level] || '';
     if (write) write(line + '\n');
     else console.log(color ? color + line + RESET : line);
-    if (stream) { try { stream.write(line + '\n'); } catch (e) {} }
+    var st = ensureStream();
+    if (st) { try { st.write(line + '\n'); } catch (e) {} }
     if (!cfg.managedLog) {
-      lines.push({ t: time, level: level, msg: msg });
+      lines.push({ t: time, level: level, msg: safeMsg });
       if (lines.length > 200) lines.shift();
     }
   }
@@ -355,6 +471,7 @@ module.exports = {
   beep: beep,
   maskWebhookUrl: maskWebhookUrl,
   redactSensitive: redactSensitive,
+  redactStructured: redactStructured,
   isInQuietHours: isInQuietHours,
   normalizeNotifyConfig: normalizeNotifyConfig,
   createNotifier: createNotifier,

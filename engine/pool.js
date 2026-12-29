@@ -14,8 +14,14 @@ function createPool(size = GROUP_SIZE, launch = fork) {
     });
     const jobs = new Map();
     const forceStopped = new Set();
-    const group = { jobs, worker, draining: false, forceStopped };
+    const group = { jobs, worker, draining: false, exited: false, killRequested: false, forceStopped };
     groups.add(group);
+    function requestWorkerKill() {
+      if (group.exited || group.killRequested || typeof worker.kill !== 'function') return true;
+      const ok = worker.kill();
+      if (ok !== false) group.killRequested = true;
+      return ok;
+    }
     function finish(token, code, signal) {
       const job = jobs.get(token);
       if (!job) return;
@@ -23,16 +29,16 @@ function createPool(size = GROUP_SIZE, launch = fork) {
       forceStopped.delete(token);
       if (!jobs.size) {
         groups.delete(group);
-        if (worker.connected) worker.disconnect();
-      } else if (group.draining && jobs.size === forceStopped.size && typeof worker.kill === 'function') {
+        if (worker.connected) { try { worker.disconnect(); } catch {} }
+      } else if (!group.exited && !group.killRequested && group.draining && jobs.size === forceStopped.size && typeof worker.kill === 'function') {
         groups.delete(group);
-        try { worker.kill(); } catch {}
+        try { requestWorkerKill(); } catch {}
       }
       job.emit('exit', code, signal);
     }
     group.finish = finish;
     worker.on('message', message => {
-      if (!message || typeof message !== 'object') return;
+      if (group.exited || !message || typeof message !== 'object') return;
       const job = jobs.get(message.token);
       if (!job) return;
       if (message.type === 'log') job.stdout.emit('data', message.line);
@@ -40,8 +46,9 @@ function createPool(size = GROUP_SIZE, launch = fork) {
       else if (message.type === 'runner') job.emit('message', message);
     });
     function lost(code, signal) {
+      group.exited = true;
       groups.delete(group);
-      for (const token of jobs.keys()) finish(token, code || 1, signal);
+      for (const token of Array.from(jobs.keys())) finish(token, code || 1, signal);
     }
     worker.once('exit', lost);
     worker.on('error', () => { if (!worker.pid) lost(1); });
@@ -57,7 +64,7 @@ function createPool(size = GROUP_SIZE, launch = fork) {
     const job = Object.assign(new EventEmitter(), {
       stdout: new EventEmitter(), stderr: new EventEmitter(), workerPid: worker.pid,
       stop(options) {
-        if (!jobs.has(token)) return Promise.resolve();
+        if (group.exited || !jobs.has(token)) return Promise.resolve();
         const retry = options && options.retry;
         if (pendingStop && !retry) return pendingStop.promise;
         // 先监听退出，再发送。断联或发送失败只能结束本次等待，不能释放任务槽。
@@ -86,7 +93,14 @@ function createPool(size = GROUP_SIZE, launch = fork) {
             forceStopped.add(token);
             if (jobs.size === forceStopped.size && typeof worker.kill === 'function') {
               groups.delete(group);
-              if (worker.kill() === false) onSend(new Error('停止未确认，工作进程未退出'));
+              if (!group.killRequested) {
+                const ok = worker.kill();
+                if (ok === false) {
+                  onSend(new Error('停止未确认，工作进程未退出'));
+                  return wait.promise;
+                }
+                group.killRequested = true;
+              }
               return wait.promise;
             }
           }

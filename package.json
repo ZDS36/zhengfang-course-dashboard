@@ -1,7 +1,7 @@
 {
   "name": "zhengfang-course-dashboard",
   "private": true,
-  "version": "1.5.1",
+  "version": "1.5.2",
   "description": "正方选课控制台 · 本机档案、课程匹配与定时任务",
   "scripts": {
     "start": "node server.js"

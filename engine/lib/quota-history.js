@@ -46,7 +46,7 @@ function createQuotaTracker(options) {
   let seenInRound = new Set();
 
   function load() {
-    if (!enabled || !fsMod || !filePath || typeof fsMod.existsSync !== 'function' || !fsMod.existsSync(filePath)) return;
+    if (!enabled || !fsMod || !filePath || typeof fsMod.readFileSync !== 'function') return;
     try {
       const parsed = JSON.parse(fsMod.readFileSync(filePath, 'utf8'));
       const cutoff = nowFn() - retentionMs;
@@ -78,8 +78,7 @@ function createQuotaTracker(options) {
       const tmpPath = filePath + '.tmp-' + process.pid + '-' + Date.now() + '-' + Math.random().toString(36).slice(2, 7);
       try {
         fsMod.writeFileSync(tmpPath, text, 'utf8');
-        try { fsMod.renameSync(tmpPath, filePath); }
-        catch { fsMod.writeFileSync(filePath, text, 'utf8'); }
+        fsMod.renameSync(tmpPath, filePath);
       } catch {}
       finally {
         try {

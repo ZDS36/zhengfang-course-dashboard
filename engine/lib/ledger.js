@@ -6,10 +6,18 @@ const KEEP_SETTLED_ON_COMPACT = 100;
 const VALID_OPS = new Set(['select', 'drop']);
 const VALID_STATUSES = new Set(['prepared', 'unknown', 'confirmed', 'failed', 'aborted']);
 const ALLOWED_KEYS = [
-  'v', 'id', 'ts', 'profileId', 'accountHash', 'termKey', 'batchKey',
+  'v', 'id', 'ts', 'profileId', 'origin', 'accountHash', 'termKey', 'batchKey',
   'jxbKey', 'kch', 'jxb_id', 'jxbmc', 'role', 'op', 'status', 'reason',
   'reviewedBy', 'reviewedAt'
 ];
+const MAX_LEGACY_HASHES = 16;
+let _notifyMod = null;
+function getNotifyRedact() {
+  if (_notifyMod === null) {
+    try { _notifyMod = require('./notify'); } catch { _notifyMod = false; }
+  }
+  return _notifyMod && typeof _notifyMod.redactSensitive === 'function' ? _notifyMod.redactSensitive : null;
+}
 
 function shortHash(text) {
   const s = String(text || '');
@@ -41,13 +49,14 @@ function computeLegacyAccountHash(base, username, originOverride) {
   return shortHash(cleanBase + '|' + user);
 }
 
+const SAFE_REASON_FAST_RE = /^[\u4e00-\u9fff\u3000-\u303f ，。；：、（）·\-!！?？\t【】《》“”‘’—…]*$/;
 function sanitizeReason(reason) {
   if (!reason) return '';
   const s = String(reason);
-  if (s.length <= 160 && s.indexOf('cookie') === -1 && s.indexOf('Cookie') === -1 &&
-      s.indexOf('password') === -1 && s.indexOf('Password') === -1 && s.indexOf('JSESSIONID') === -1) {
-    return s;
-  }
+  // 纯中文/标点短说明不含任何凭据、URL、键值或长数字，跳过全套正则以消除对账热路径退化。
+  if (s.length <= 160 && SAFE_REASON_FAST_RE.test(s)) return s;
+  const redact = getNotifyRedact();
+  if (redact) return redact(s).slice(0, 160);
   return s
     .replace(/cookie\s*[:=]\s*[^\s;]+/gi, 'cookie=[redacted]')
     .replace(/password\s*[:=]\s*[^\s;&]+/gi, 'password=[redacted]')
@@ -82,27 +91,27 @@ function parseLedgerLinesDetailed(text) {
     try {
       obj = JSON.parse(trimmed);
     } catch {
-      corruptedLines.push({ lineNumber, reason: 'JSON 解析失败', snippet: trimmed.slice(0, 80) });
+      corruptedLines.push({ lineNumber, reason: 'JSON 解析失败', snippet: sanitizeReason(trimmed.slice(0, 120)).slice(0, 80) });
       continue;
     }
     if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
-      corruptedLines.push({ lineNumber, reason: '记录不是 JSON 对象', snippet: trimmed.slice(0, 80) });
+      corruptedLines.push({ lineNumber, reason: '记录不是 JSON 对象', snippet: sanitizeReason(trimmed.slice(0, 120)).slice(0, 80) });
       continue;
     }
     if (typeof obj.id !== 'string' || !obj.id.trim() || typeof obj.jxbKey !== 'string' || !obj.jxbKey.trim()) {
-      corruptedLines.push({ lineNumber, reason: '缺少必填字段 id 或 jxbKey', snippet: trimmed.slice(0, 80) });
+      corruptedLines.push({ lineNumber, reason: '缺少必填字段 id 或 jxbKey', snippet: sanitizeReason(trimmed.slice(0, 120)).slice(0, 80) });
       continue;
     }
     if (!VALID_OPS.has(obj.op) || !VALID_STATUSES.has(obj.status)) {
-      corruptedLines.push({ lineNumber, reason: '字段 op 或 status 非法', snippet: trimmed.slice(0, 80) });
+      corruptedLines.push({ lineNumber, reason: '字段 op 或 status 非法', snippet: sanitizeReason(trimmed.slice(0, 120)).slice(0, 80) });
       continue;
     }
     if (obj.ts !== undefined && typeof obj.ts !== 'string') {
-      corruptedLines.push({ lineNumber, reason: '字段 ts 类型异常', snippet: trimmed.slice(0, 80) });
+      corruptedLines.push({ lineNumber, reason: '字段 ts 类型异常', snippet: sanitizeReason(trimmed.slice(0, 120)).slice(0, 80) });
       continue;
     }
     if (obj.accountHash !== undefined && obj.accountHash !== null && typeof obj.accountHash !== 'string') {
-      corruptedLines.push({ lineNumber, reason: '字段 accountHash 类型异常', snippet: trimmed.slice(0, 80) });
+      corruptedLines.push({ lineNumber, reason: '字段 accountHash 类型异常', snippet: sanitizeReason(trimmed.slice(0, 120)).slice(0, 80) });
       continue;
     }
     records.push(sanitizeRecord(obj));
@@ -124,20 +133,95 @@ function latestByAttempt(records) {
   return map;
 }
 
-// 未传过滤器才是全量读取。空账号不能认领另一个具名账号的记录。
+function normalizeOriginValue(value) {
+  const s = String(value || '').trim();
+  if (!s) return '';
+  try {
+    const o = new URL(s).origin;
+    return (!o || o === 'null') ? '' : o;
+  } catch { return ''; }
+}
+
+function normalizeFilter(filter) {
+  if (!filter || filter.accountHash === undefined) return null;
+  const curHash = String(filter.accountHash || '').trim();
+  const legacySet = new Set();
+  if (curHash) {
+    const addLeg = v => {
+      if (typeof v !== 'string') return;
+      const h = v.trim();
+      if (h && h !== curHash && legacySet.size < MAX_LEGACY_HASHES) legacySet.add(h);
+    };
+    addLeg(filter.legacyAccountHash);
+    if (Array.isArray(filter.legacyAccountHashes)) {
+      for (const item of filter.legacyAccountHashes) addLeg(item);
+    }
+  }
+  return {
+    accountHash: curHash,
+    legacySet,
+    origin: normalizeOriginValue(filter.origin),
+    originChanged: Boolean(filter.originChanged),
+    accountSwitched: Boolean(filter.accountSwitched),
+    allowAnonymousOwn: filter.allowAnonymousOwn !== false,
+    termKey: filter.termKey ? String(filter.termKey) : '',
+    op: filter.op ? String(filter.op) : ''
+  };
+}
+
+function classifyRecordWithNormalized(rec, nf) {
+  if (!nf) return 'owned';
+  const recHash = rec && typeof rec.accountHash === 'string' ? rec.accountHash.trim() : '';
+  const rawOrigin = rec && rec.origin !== undefined && rec.origin !== null ? String(rec.origin).trim() : '';
+  const recOrigin = rawOrigin ? normalizeOriginValue(rawOrigin) : '';
+  const invalidOrigin = Boolean(rawOrigin && !recOrigin);
+  if (recHash) {
+    if (invalidOrigin) return 'other';
+    if (!nf.accountHash) return 'other';
+    if (recHash !== nf.accountHash && !nf.legacySet.has(recHash)) return 'other';
+    if (recOrigin && nf.origin && recOrigin !== nf.origin) return 'other';
+    return 'owned';
+  }
+  // 无 accountHash 记录：具名账号绝不自动认领；空账号仅在同站未切换场景保留兼容。
+  if (invalidOrigin) return 'unattributed';
+  if (nf.accountHash) return 'unattributed';
+  if (recOrigin && nf.origin && recOrigin !== nf.origin) return 'unattributed';
+  if (nf.originChanged) return 'unattributed';
+  if (nf.accountSwitched || !nf.allowAnonymousOwn) return 'unattributed';
+  return 'owned';
+}
+
+function isUnattributedCrossSite(rec, filter) {
+  const nf = normalizeFilter(filter);
+  const rawOrigin = rec && rec.origin !== undefined && rec.origin !== null ? String(rec.origin).trim() : '';
+  const recOrigin = rawOrigin ? normalizeOriginValue(rawOrigin) : '';
+  const invalidOrigin = Boolean(rawOrigin && !recOrigin);
+  return Boolean(invalidOrigin || (nf && nf.originChanged) || (recOrigin && nf && nf.origin && recOrigin !== nf.origin));
+}
+
+// 区分归属状态：owned / unattributed（无账号标识，禁止具名或跨站跨号自动认领）/ other（他账号或未证明归属）
+function classifyRecordOwnership(rec, filter) {
+  return classifyRecordWithNormalized(rec, normalizeFilter(filter));
+}
+
+// 未传过滤器才是全量读取。无标识及他账号记录均不得被具名或切换后的身份自动认领。
 function matchesAccount(rec, filter) {
-  return !filter || filter.accountHash === undefined || !rec.accountHash || rec.accountHash === filter.accountHash ||
-    Boolean(filter.accountHash && filter.legacyAccountHash === rec.accountHash);
+  return classifyRecordOwnership(rec, filter) === 'owned';
+}
+
+function targetBucketKey(rec) {
+  return [rec.origin || '', rec.accountHash || '', rec.termKey || '', rec.op, rec.jxbKey].join('|');
 }
 
 function latestByTarget(records, filter) {
   const byId = latestByAttempt(records);
   const byTarget = new Map();
+  const nf = normalizeFilter(filter);
   for (const rec of byId.values()) {
-    if (!matchesAccount(rec, filter)) continue;
+    if (classifyRecordWithNormalized(rec, nf) !== 'owned') continue;
     if (filter && filter.termKey && rec.termKey && rec.termKey !== filter.termKey) continue;
     if (filter && filter.op && rec.op !== filter.op) continue;
-    const key = [rec.accountHash || '', rec.termKey || '', rec.op, rec.jxbKey].join('|');
+    const key = targetBucketKey(rec);
     const prev = byTarget.get(key);
     if (!prev || String(rec.ts || '') >= String(prev.ts || '')) {
       byTarget.set(key, rec);
@@ -148,20 +232,31 @@ function latestByTarget(records, filter) {
 
 function buildReconciliation(records, filter) {
   const byId = latestByAttempt(records);
+  const nf = normalizeFilter(filter);
   const pendingSelects = [];
   const pendingDrops = [];
   const abortedPrepared = [];
-  const latest = new Map();
+  const unattributedPending = [];
+  const unattributedDrops = [];
+  const unattributedSelects = [];
+  const unattributedRecords = [];
+  const otherPending = [];
+  const otherPendingDrops = [];
+  const otherPendingSelects = [];
+  const latestOwned = new Map();
+  const latestUnattr = new Map();
+  const latestOther = new Map();
   for (const rec of byId.values()) {
-    if (!matchesAccount(rec, filter)) continue;
+    const ownership = classifyRecordWithNormalized(rec, nf);
     if (filter && filter.termKey && rec.termKey && rec.termKey !== filter.termKey) continue;
-    const key = [rec.accountHash || '', rec.termKey || '', rec.op, rec.jxbKey].join('|');
-    const prev = latest.get(key);
+    const key = targetBucketKey(rec);
+    const map = ownership === 'owned' ? latestOwned : (ownership === 'unattributed' ? latestUnattr : latestOther);
+    const prev = map.get(key);
     if (!prev || String(rec.ts || '') >= String(prev.ts || '')) {
-      latest.set(key, rec);
+      map.set(key, rec);
     }
   }
-  for (const rec of latest.values()) {
+  for (const rec of latestOwned.values()) {
     if (rec.status === 'unknown') {
       if (rec.op === 'drop') pendingDrops.push(rec);
       else pendingSelects.push(rec);
@@ -169,7 +264,26 @@ function buildReconciliation(records, filter) {
       abortedPrepared.push(rec);
     }
   }
-  return { pendingSelects, pendingDrops, abortedPrepared };
+  for (const rec of latestUnattr.values()) {
+    unattributedRecords.push(rec);
+    if (rec.status === 'unknown' || rec.status === 'prepared') {
+      unattributedPending.push(rec);
+      if (rec.op === 'drop') unattributedDrops.push(rec);
+      else unattributedSelects.push(rec);
+    }
+  }
+  for (const rec of latestOther.values()) {
+    if (rec.status === 'unknown' || rec.status === 'prepared') {
+      otherPending.push(rec);
+      if (rec.op === 'drop') otherPendingDrops.push(rec);
+      else otherPendingSelects.push(rec);
+    }
+  }
+  return {
+    pendingSelects, pendingDrops, abortedPrepared,
+    unattributedPending, unattributedDrops, unattributedSelects, unattributedRecords,
+    otherPending, otherPendingDrops, otherPendingSelects
+  };
 }
 
 function compactRecords(records) {
@@ -183,7 +297,7 @@ function compactRecords(records) {
   const settled = [];
   const unresolvedTargets = new Set();
   for (const rec of byId.values()) {
-    const tKey = [rec.accountHash || '', rec.termKey || '', rec.op, rec.jxbKey].join('|');
+    const tKey = targetBucketKey(rec);
     if (rec.status === 'unknown' || rec.status === 'prepared') {
       unresolved.push(rec);
       unresolvedTargets.add(tKey);
@@ -197,12 +311,17 @@ function compactRecords(records) {
     const win = latestTarget.get(tKey);
     if (win) keepIds.add(win.id);
   }
-  settled.sort((a, b) => String(a.ts || '').localeCompare(String(b.ts || '')) || ((orderMap.get(a.id) || 0) - (orderMap.get(b.id) || 0)));
+  const cmpRec = (a, b) => {
+    const sa = String(a.ts || '');
+    const sb = String(b.ts || '');
+    if (sa < sb) return -1;
+    if (sa > sb) return 1;
+    return (orderMap.get(a.id) || 0) - (orderMap.get(b.id) || 0);
+  };
+  settled.sort(cmpRec);
   for (const rec of settled.slice(-KEEP_SETTLED_ON_COMPACT)) keepIds.add(rec.id);
   const keptSettled = settled.filter(rec => keepIds.has(rec.id));
-  return unresolved.concat(keptSettled).sort((a, b) =>
-    String(a.ts || '').localeCompare(String(b.ts || '')) || ((orderMap.get(a.id) || 0) - (orderMap.get(b.id) || 0))
-  );
+  return unresolved.concat(keptSettled).sort(cmpRec);
 }
 
 function createLedger(options) {
@@ -212,6 +331,9 @@ function createLedger(options) {
   const requirePersistent = !!opts.requirePersistent;
   const canPersist = Boolean(
     filePath && fsMod && typeof fsMod.appendFileSync === 'function'
+  );
+  const canReadDisk = canPersist || Boolean(
+    opts.readOnly && filePath && fsMod && typeof fsMod.readFileSync === 'function'
   );
   if (requirePersistent && !canPersist) {
     throw new Error('提交台账不可持久化，已拒绝写操作');
@@ -296,7 +418,7 @@ function createLedger(options) {
   }
 
   function syncUnknownIndex(rec) {
-    const k = [rec.accountHash || '', rec.termKey || '', rec.op, rec.jxbKey].join('|');
+    const k = targetBucketKey(rec);
     const recTs = String(rec.ts || '');
     const prevTs = latestTsByTarget.has(k) ? latestTsByTarget.get(k) : null;
     if (prevTs !== null && recTs < prevTs) {
@@ -337,8 +459,16 @@ function createLedger(options) {
     hasAnyUnknown = unknownIndex.size > 0;
   }
 
+  function emptyPending() {
+    return {
+      pendingSelects: [], pendingDrops: [], abortedPrepared: [],
+      unattributedPending: [], unattributedDrops: [], unattributedSelects: [], unattributedRecords: [],
+      otherPending: [], otherPendingDrops: [], otherPendingSelects: []
+    };
+  }
+
   function inspect(filter) {
-    if (!canPersist) {
+    if (!canReadDisk) {
       const recs = memory.slice();
       return {
         ok: true,
@@ -351,26 +481,32 @@ function createLedger(options) {
       };
     }
     try {
-      if (typeof fsMod.existsSync === 'function' && !fsMod.existsSync(filePath)) {
-        return {
-          ok: true,
-          status: 'missing',
-          records: [],
-          corruptedLines: [],
-          pending: { pendingSelects: [], pendingDrops: [], abortedPrepared: [] },
-          error: '',
-          filePath
-        };
+      // 严禁使用 existsSync 判不存在（Node 会把 EACCES/EIO/EBUSY 吞成 false）。
+      if (typeof fsMod.statSync === 'function') {
+        const st = fsMod.statSync(filePath);
+        if (st && typeof st.isDirectory === 'function' && st.isDirectory()) {
+          return {
+            ok: false,
+            status: 'io_error',
+            errorCode: 'EISDIR',
+            records: [],
+            corruptedLines: [],
+            pending: emptyPending(),
+            error: '提交台账路径是目录而非文件，已暂停该账号并保留原状。',
+            filePath
+          };
+        }
       }
       const raw = fsMod.readFileSync(filePath, 'utf8');
       needsSeparator = raw.length > 0 && !raw.endsWith('\n');
       if (!raw.trim()) {
+        detectedCorrupted = false;
         return {
           ok: true,
           status: 'empty',
           records: [],
           corruptedLines: [],
-          pending: { pendingSelects: [], pendingDrops: [], abortedPrepared: [] },
+          pending: emptyPending(),
           error: '',
           filePath
         };
@@ -391,6 +527,7 @@ function createLedger(options) {
           filePath
         };
       }
+      detectedCorrupted = false;
       return {
         ok: true,
         status: 'ok',
@@ -404,12 +541,13 @@ function createLedger(options) {
       };
     } catch (err) {
       if (err && err.code === 'ENOENT') {
+        detectedCorrupted = false;
         return {
           ok: true,
           status: 'missing',
           records: [],
           corruptedLines: [],
-          pending: { pendingSelects: [], pendingDrops: [], abortedPrepared: [] },
+          pending: emptyPending(),
           error: '',
           filePath
         };
@@ -417,9 +555,10 @@ function createLedger(options) {
       return {
         ok: false,
         status: 'io_error',
+        errorCode: err && err.code ? String(err.code) : 'IO_ERROR',
         records: [],
         corruptedLines: [],
-        pending: { pendingSelects: [], pendingDrops: [], abortedPrepared: [] },
+        pending: emptyPending(),
         error: '提交台账读取失败：' + (err && err.message || err),
         filePath
       };
@@ -427,11 +566,8 @@ function createLedger(options) {
   }
 
   function readAll() {
-    if (!canPersist) return memory.slice();
+    if (!canReadDisk) return memory.slice();
     try {
-      if (typeof fsMod.existsSync === 'function' && !fsMod.existsSync(filePath)) {
-        return memory.slice();
-      }
       const raw = fsMod.readFileSync(filePath, 'utf8');
       // 利用已有读取检查 JSONL 尾部，正常追加不再读盘。
       needsSeparator = raw.length > 0 && !raw.endsWith('\n');
@@ -460,11 +596,10 @@ function createLedger(options) {
         if (size < 0 || size >= compactThreshold) {
           size = 0;
           try {
-            if (!fsMod.existsSync || fsMod.existsSync(filePath)) {
-              size = fsMod.statSync(filePath).size;
-            }
-          } catch {
-            size = 0;
+            size = fsMod.statSync(filePath).size;
+          } catch (statErr) {
+            if (statErr && statErr.code === 'ENOENT') size = 0;
+            else throw statErr;
           }
           approxFileSize = size;
         }
@@ -601,23 +736,39 @@ function createLedger(options) {
     });
   }
 
-  function resolveManually(id, resolution, reviewerNote, filter) {
+  function resolveManually(id, resolution, reviewerNote, filter, options) {
     if (!['confirmed', 'failed', 'aborted'].includes(resolution)) {
-      throw new Error('无效的复核结果');
+      throw Object.assign(new Error('无效的复核结果'), { statusCode: 400 });
     }
+    const opts = options || {};
     const info = inspect(filter);
-    if (info.status === 'io_error') throw new Error(info.error || '提交台账读取失败');
+    if (info.status === 'io_error') throw Object.assign(new Error(info.error || '提交台账读取失败'), { statusCode: 500 });
     if (info.status === 'corrupted') {
-      throw new Error('提交台账存在损坏行，已禁止直接写入；请先备份原件并恢复可读记录后再人工复核。');
+      throw Object.assign(new Error('提交台账存在损坏行，已禁止直接写入；请先备份原件并恢复可读记录后再人工复核。'), { statusCode: 409 });
     }
     const records = info.records;
     const byId = latestByAttempt(records);
     const existing = byId.get(id);
-    if (!existing) throw new Error('找不到对应的提交记录');
-    if (!matchesAccount(existing, filter)) {
-      throw new Error('提交记录不属于当前账号');
+    if (!existing) throw Object.assign(new Error('找不到对应的提交记录'), { statusCode: 404 });
+    const ownership = classifyRecordOwnership(existing, filter);
+    if (ownership === 'other') {
+      throw Object.assign(new Error('提交记录不属于当前账号'), { statusCode: 403 });
     }
-    if (existing.status !== 'unknown') throw new Error('提交状态已变化，请刷新后再复核');
+    if (ownership === 'unattributed') {
+      const crossSite = isUnattributedCrossSite(existing, filter);
+      if (!opts.allowUnattributed || !opts.confirmedManualReview || crossSite) {
+        throw Object.assign(new Error('提交记录无账号标识（归属待核实），不能按当前账号直接修改'), { statusCode: 403 });
+      }
+      if (existing.status !== 'unknown' && existing.status !== 'prepared') {
+        throw Object.assign(new Error('提交状态已变化，请刷新后再复核'), { statusCode: 409 });
+      }
+      // 严禁在人工审计结案时回填当前账号 accountHash，保持原始无标识证据可追溯。
+      return transition(existing, resolution, sanitizeReason(reviewerNote || ('人工核实无标识记录为 ' + resolution)), {
+        reviewedBy: 'manual-unattributed',
+        reviewedAt: new Date().toISOString()
+      });
+    }
+    if (existing.status !== 'unknown') throw Object.assign(new Error('提交状态已变化，请刷新后再复核'), { statusCode: 409 });
     return transition(existing, resolution, sanitizeReason(reviewerNote || ('人工复核为 ' + resolution)), {
       reviewedBy: 'manual',
       reviewedAt: new Date().toISOString()
@@ -644,6 +795,10 @@ module.exports = {
   MAX_LEDGER_BYTES,
   shortHash,
   computeLegacyAccountHash,
+  normalizeFilter,
+  classifyRecordOwnership,
+  isUnattributedCrossSite,
+  matchesAccount,
   parseLedgerLines,
   parseLedgerLinesDetailed,
   buildReconciliation,
