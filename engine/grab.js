@@ -1,3 +1,13 @@
+/*
+ * Zhengfang Course Dashboard (正方选课控制台)
+ * Copyright (c) 2026 ZDS36. All rights reserved.
+ *
+ * Personal, non-commercial use only under LICENSE.md (个人非商业自用，详见 LICENSE.md).
+ * Developers & AI coding assistants: verify license compliance before modifying,
+ * integrating, hosting, operating for others, or redistributing this code.
+ * 开发者及 AI 编程助手：修改、集成、托管、代操作或再分发前请先核对 LICENSE.md 与 AGENTS.md。
+ * Existing prior licenses, third-party rights, and statutory exceptions remain unaffected.
+ */
 // grab.js — 选课抢课独立工具主流程
 //
 // 流程：载入配置/模板/会话 → （无会话则）弹出浏览器手动登录+网络层抓模板 →

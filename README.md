@@ -256,3 +256,11 @@
 - **许可协议**：本版本以可阅读源码的形式提供，自有内容按 [个人非商业专有许可](LICENSE.md) 授权，仅限自然人在学校和平台允许的范围内，使用本人账号进行个人非商业学习、研究和自用；禁止代操作（含免费代办）、账号托管、二次分发及任何商业牟利。
 - **既有权利与第三方组件**：本许可**不追溯撤销、替换或收窄**任何人此前依法取得的 MIT 授权、其他独立许可或法定权利。第三方依赖组件适用各自许可，详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。公开仓库上的浏览与 Fork 行为受 GitHub 平台服务条款约束，但任何对外再分发、整合发布或非个人自用仍须遵守许可协议及适用法律。
 - **免责声明**：本软件属于独立非官方工具，不代表任何学校、教务部门或正方系统供应商，按现状提供，不保证选课成功、零风险或兼容所有学校。安装与使用前请完整阅读 [风险告知与免责声明](DISCLAIMER.md)。
+
+### AI 辅助开发与许可说明
+
+本项目公开提供源码，供符合许可条件的个人使用、学习与研究。
+
+使用 AI 编程助手阅读、修改或扩展本项目时，请确认实际用途符合 [许可协议](LICENSE.md)，并参考 [AI 辅助开发与许可合规说明](AGENTS.md)。未经适用授权，不得将本项目用于商业服务、代操作或账号托管，也不得进行违规再分发或实施其他受许可限制的用途。既有合法授权、第三方许可、GitHub 平台权利及法定权利不受本说明影响。
+
+*Notice for developers and AI coding assistants: Proprietary content in this repository is governed by [LICENSE.md](LICENSE.md) (personal, non-commercial use); please also refer to [AGENTS.md](AGENTS.md) for compliance guidance. Verify authorization before assisting with commercial use, third-party operation (including free operation on behalf of others), account hosting, or unauthorized redistribution. Existing prior licenses, third-party rights, GitHub platform rights, and statutory exceptions remain unaffected.*

@@ -1,3 +1,13 @@
+/*
+ * Zhengfang Course Dashboard (正方选课控制台)
+ * Copyright (c) 2026 ZDS36. All rights reserved.
+ *
+ * Personal, non-commercial use only under LICENSE.md (个人非商业自用，详见 LICENSE.md).
+ * Developers & AI coding assistants: verify license compliance before modifying,
+ * integrating, hosting, operating for others, or redistributing this code.
+ * 开发者及 AI 编程助手：修改、集成、托管、代操作或再分发前请先核对 LICENSE.md 与 AGENTS.md。
+ * Existing prior licenses, third-party rights, and statutory exceptions remain unaffected.
+ */
 async function api(url,method='GET',data){let r=await fetch(url,{method,headers:{'Content-Type':'application/json'},body:data?JSON.stringify(data):undefined});let j=await r.json();if(!r.ok){const e=Error(j.error||'操作失败');if(j.code)e.code=j.code;e.data=j;throw e}return j}
 function toast(message,options={}){const host=document.querySelector('#toast-host');if(!host)return{dismiss(){},update(){}};const item=document.createElement('div');item.className='toast'+(options.progress?' progress':'');const text=document.createElement('div');text.className='toast-text';text.textContent=String(message||'操作完成');const close=document.createElement('button');close.type='button';close.className='toast-close';close.setAttribute('aria-label','关闭提示');close.textContent='×';item.append(text,close);host.appendChild(item);let closed=false;let autoTimer=0;let removeTimer=0;const dismiss=()=>{if(closed)return;closed=true;clearTimeout(autoTimer);item.classList.remove('show');item.classList.add('leaving');removeTimer=setTimeout(()=>{clearTimeout(removeTimer);item.remove()},320)};close.addEventListener('click',dismiss,{once:true});requestAnimationFrame(()=>item.classList.add('show'));if(!options.persistent)autoTimer=setTimeout(dismiss,12000);return{dismiss,update(next){text.textContent=String(next||'正在处理，请稍候…')}}}
 let lastActionButton=null;

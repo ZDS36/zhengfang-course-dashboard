@@ -1,3 +1,13 @@
+/*
+ * Zhengfang Course Dashboard (正方选课控制台)
+ * Copyright (c) 2026 ZDS36. All rights reserved.
+ *
+ * Personal, non-commercial use only under LICENSE.md (个人非商业自用，详见 LICENSE.md).
+ * Developers & AI coding assistants: verify license compliance before modifying,
+ * integrating, hosting, operating for others, or redistributing this code.
+ * 开发者及 AI 编程助手：修改、集成、托管、代操作或再分发前请先核对 LICENSE.md 与 AGENTS.md。
+ * Existing prior licenses, third-party rights, and statutory exceptions remain unaffected.
+ */
 // lib/conflict.js — 冲突源定位 + 退课安全锁 + 明确授权单门换课
 //
 // 默认安全锁：
